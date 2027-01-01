@@ -182,7 +182,17 @@ impl Client {
     ) -> Result<T, Error> {
         let request = Request::new(self.next_id, method, params);
         self.next_id += 1;
-        rpc::write_message(&mut self.stream, &request)
+        let line = serde_json::to_vec(&request).map_err(|e| Error::Io(e.into()))?;
+        // The daemon hangs up on a longer line, often before its reply can be read.
+        if line.len() > rpc::MAX_LINE {
+            let message = format!(
+                "request too long: {} bytes, the limit is {}",
+                line.len(),
+                rpc::MAX_LINE
+            );
+            return Err(Error::Io(io::Error::new(ErrorKind::InvalidInput, message)));
+        }
+        rpc::write_line(&mut self.stream, line)
             .await
             .map_err(Error::Io)?;
         let line = rpc::read_line(&mut self.stream)
@@ -190,7 +200,9 @@ impl Client {
             .map_err(Error::Io)?
             .ok_or_else(|| Error::Io(ErrorKind::UnexpectedEof.into()))?;
         let response: Response = serde_json::from_slice(&line).map_err(|e| Error::Io(e.into()))?;
-        if response.jsonrpc != request.jsonrpc || response.id != request.id {
+        // An error about a line the daemon could not read has a null id.
+        let unread = response.error.is_some() && response.id.is_null();
+        if response.jsonrpc != request.jsonrpc || (response.id != request.id && !unread) {
             return Err(Error::Io(io::Error::new(
                 ErrorKind::InvalidData,
                 "JSON-RPC response version or request ID does not match",

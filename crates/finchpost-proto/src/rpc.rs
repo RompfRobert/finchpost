@@ -30,7 +30,14 @@ where
     W: AsyncWrite + Unpin,
     T: Serialize,
 {
-    let mut line = serde_json::to_vec(message)?;
+    write_line(writer, serde_json::to_vec(message)?).await
+}
+
+/// `line` comes without its newline.
+pub async fn write_line<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut line: Vec<u8>,
+) -> io::Result<()> {
     line.push(b'\n');
     writer.write_all(&line).await?;
     writer.flush().await

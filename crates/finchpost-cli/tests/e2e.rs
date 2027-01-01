@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
+use finchpost_proto::client::Client;
+use finchpost_proto::rpc::MAX_LINE;
 use finchpost_proto::transport::{self, ClientStream, Listener};
 use finchpost_proto::{EXIT_ALREADY_RUNNING, PROTOCOL};
 use serde_json::{Value, json};
@@ -725,6 +727,36 @@ fn ping_rejects_replies_for_another_request_or_protocol() {
         assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
         assert!(out.stdout.is_empty());
     }
+}
+
+/// The daemon answers a line it could not read under a null id.
+#[test]
+fn an_error_without_a_request_id_is_shown_but_a_result_is_not() {
+    let error = json!({ "code": -32700, "message": "line too long" });
+    let reply = json!({ "jsonrpc": "2.0", "id": null, "error": error });
+    let out = ping_fake_daemon(vec![vec![reply_hello(PROTOCOL), reply]]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("line too long"), "{}", stderr(&out));
+
+    let pong = json!({ "pid": 42, "version": "7.7.7" });
+    let reply = json!({ "jsonrpc": "2.0", "id": null, "result": pong });
+    let out = ping_fake_daemon(vec![vec![reply_hello(PROTOCOL), reply]]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+}
+
+#[test]
+fn a_too_long_request_is_refused_before_it_is_sent() {
+    let (_tmp, dir) = data_dir();
+    let daemon = start(&dir);
+    runtime().block_on(async {
+        let mut client = Client::connect(&dir).await.unwrap();
+        let params = json!({ "ignored": "a".repeat(MAX_LINE) });
+        let error = client.call::<Value>("ping", params).await.unwrap_err();
+        assert!(error.to_string().contains("request too long"), "{error}");
+        // Nothing was sent, so the connection still works.
+        let pong: Value = client.call("ping", json!({})).await.unwrap();
+        assert_eq!(pong["pid"], daemon.0.id());
+    });
 }
 
 #[test]
