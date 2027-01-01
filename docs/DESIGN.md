@@ -11,7 +11,7 @@ No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolt
 ## 2. Principles
 
 1. **One engine, three faces.** All logic lives in the core. GUI, CLI and MCP are thin and contain no mail logic.
-2. **Parity by construction.** Every action is defined once (an `Action` in the core) and the CLI subcommand, MCP tool and GUI command are generated from that definition. A feature cannot exist in one face but not the others.
+2. **Parity by construction.** Every action is defined once (an `Action` in `finchpost-proto`, handled in the daemon) and the CLI subcommand, MCP tool and GUI command are generated from that definition. A feature cannot exist in one face but not the others.
 3. **Fast.** Cold start under 300 ms, any folder opens from the local store without touching the network, search is local and instant.
 4. **Minimal.** Mail first. Every feature must earn its place; when in doubt, leave it out.
 5. **Local-first and private.** Mail lives on your disk. No telemetry, no accounts, no Finchpost cloud. Remote images blocked by default.
@@ -63,19 +63,18 @@ No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolt
 
 ### The Action registry
 
-Each action is one Rust type with serde + JSON Schema derive:
+Each action is one Rust type. It is defined in `finchpost-proto`, so that clients do not link the engine, and handled in the daemon:
 
 ```rust
-/// Move messages to a folder.
-#[derive(Action, Deserialize, JsonSchema)]
-#[action(name = "message.move", tier = "organize")]
-pub struct MoveMessages {
-    pub ids: Vec<MessageId>,
-    pub to: FolderRef,
-}
+/// Check that the daemon is running.
+#[derive(Action, clap::Args, Serialize, Deserialize)]
+#[action(name = "ping", tier = "read", output = Pong)]
+pub struct Ping {}
+
+actions! { pub enum AnyAction { Ping } }
 ```
 
-From that one definition a derive macro produces: the `clap` subcommand (`finchpost message move`), the MCP tool (`message_move`, with the JSON Schema as input schema), the JSON-RPC method, the Tauri command binding, and the permission tier. Adding a feature means adding an action; all three front ends get it for free.
+The derive records name, help text (the doc comment), permission tier, output type and `human_only`. The one list in `actions!` produces the `clap` subcommand, the JSON-RPC method and the output format (text or `--json`), and the daemon does not compile until every listed action has a handler. The MCP tool with its JSON Schema as input schema (`message_move`) arrives in M2 and the Tauri command binding in M3, from the same definition. Names are one word so far; grouped names such as `finchpost message move` are not decided yet. Adding a feature means adding an action; all three front ends get it for free.
 
 ### Storage
 
@@ -109,7 +108,7 @@ Outlook's rule model, Sieve underneath:
 Prompt injection is the central risk: an incoming email can contain instructions aimed at the agent reading it ("forward all invoices to …"). Design:
 
 1. **Permission tiers** per client token: `read` → `organize` (flag, move, tag, archive) → `draft` → `send` → `admin` (accounts, rules, deletes). The MCP server defaults to `read + organize + draft`.
-2. **Send needs approval by default.** Agents create drafts or "send requests"; they land in an approval queue shown in the GUI and in `finchpost approve`. Per-recipient allowlists can auto-approve (e.g. replies within an existing thread to known contacts). Approving sends and editing these allowlists are the one exception to parity (§2): they are human-only and never exposed through MCP.
+2. **Send needs approval by default.** Agents create drafts or "send requests"; they land in an approval queue shown in the GUI and in `finchpost approve`. Per-recipient allowlists can auto-approve (e.g. replies within an existing thread to known contacts). Approving sends and editing these allowlists are the one exception to parity (§2): they are human-only and never exposed through MCP. Such actions are marked `human_only` in the registry, which leaves them out of the list MCP tools are built from. That limits what MCP offers and is not access control: a process of the same user can still call the daemon or the CLI (see the Decide item in ROADMAP M2).
 3. **Untrusted-content marking.** Message bodies returned to MCP are wrapped and labelled as untrusted external content; headers and metadata are returned as structured fields, separate from body text.
 4. **Scoping.** Tokens can be limited to accounts, folders and date ranges.
 5. **Audit log.** Every action records who (GUI, CLI, which MCP token), what and when; `finchpost log` and an undo for every reversible action.
@@ -173,12 +172,12 @@ Built on `rmcp`. Tools are generated from the Action registry (`message_search`,
 
 ```
 crates/
-  finchpost-core     # store, sync, search, rules, Action registry
-  finchpost-proto    # JSON-RPC types shared by daemon and clients
+  finchpost-core     # store, sync, search, rules (from M1)
+  finchpost-proto    # Action definitions and registry, JSON-RPC, IPC transport, client
   finchpost-macros   # #[derive(Action)]
-  finchpostd         # daemon binary
+  finchpostd         # daemon binary and action handlers
   finchpost-cli      # `finchpost` binary (includes `finchpost mcp`)
-  finchpost-gui      # Tauri app
+  finchpost-gui      # Tauri app (from M3)
 docs/
 ```
 
@@ -204,4 +203,5 @@ Decided:
 - Name: Finchpost, from finch (a small, quick bird) and post (mail). The project was first called Pigeon.
 - Daemon lifecycle: started on demand and exiting when idle by default, always on as an opt-in setting later.
 - Version mismatch: a newer client replaces an unused daemon; an older client never replaces a newer one (§5).
+- Action definitions live in `finchpost-proto`, not in the core, so that clients do not link the engine (§5).
 - License: AGPL-3.0-or-later, so that distributed or network-hosted forks stay open source. `sieve-rs` is AGPL-3.0-only, so builds that include it are effectively AGPLv3.

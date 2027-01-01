@@ -5,9 +5,10 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use finchpost_proto::client::{Client, Error};
-use finchpost_proto::{Pong, paths, spawn};
+use finchpost_proto::{AnyAction, paths, spawn};
+use serde_json::Value;
 
 #[derive(Parser)]
 #[command(name = "finchpost", version, about = "Finchpost mail client")]
@@ -16,13 +17,7 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
-    command: Command,
-}
-
-#[derive(Subcommand)]
-enum Command {
-    /// Check that the daemon is running
-    Ping,
+    action: AnyAction,
 }
 
 fn main() -> ExitCode {
@@ -45,20 +40,35 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    match cli.command {
-        Command::Ping => {
-            let pong: Pong = runtime.block_on(async {
-                let mut client = Client::connect_or_start(&dir, &daemon).await?;
-                client.call("ping", serde_json::json!({})).await
-            })?;
-            // Unlike `println!`, does not panic when stdout is closed.
-            let mut out = std::io::stdout();
-            if cli.json {
-                writeln!(out, "{}", serde_json::to_string(&pong)?)?;
-            } else {
-                writeln!(out, "finchpostd {} (pid {})", pong.version, pong.pid)?;
-            }
-        }
-    }
+    let (method, params) = cli.action.request()?;
+    let result: Value = runtime.block_on(async {
+        let mut client = Client::connect_or_start(&dir, &daemon).await?;
+        client.call(method, params).await
+    })?;
+    // Unlike `println!`, does not panic when stdout is closed.
+    writeln!(
+        std::io::stdout(),
+        "{}",
+        cli.action.render(result, cli.json)?
+    )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    /// An action argument called `json` takes the place of the global flag, and clap panics.
+    #[test]
+    fn no_action_argument_clashes_with_json() {
+        for action in Cli::command().get_subcommands() {
+            let clash = action
+                .get_arguments()
+                .any(|arg| arg.get_id() == "json" || arg.get_long() == Some("json"));
+            assert!(!clash, "{}", action.get_name());
+        }
+        Cli::command().debug_assert();
+    }
 }

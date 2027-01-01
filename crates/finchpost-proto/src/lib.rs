@@ -1,7 +1,9 @@
 //! What `finchpostd` and its clients share.
 
-use serde::{Deserialize, Serialize};
+// So that the derive's `::finchpost_proto` paths work in this crate too.
+extern crate self as finchpost_proto;
 
+pub mod actions;
 pub mod client;
 pub mod paths;
 pub mod rpc;
@@ -16,9 +18,8 @@ pub const PROTOCOL: u32 = 1;
 /// Exit code of `finchpostd` when another daemon already serves the data directory.
 pub const EXIT_ALREADY_RUNNING: u8 = 10;
 
-/// Result of the `ping` method.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Pong {
-    pub pid: u32,
-    pub version: String,
-}
+pub use actions::{Action, ActionMeta, AnyAction, Ping, Pong, Tier};
+
+// For what `actions!` expands to.
+#[doc(hidden)]
+pub use {clap, serde_json};

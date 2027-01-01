@@ -151,9 +151,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "finchpost-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
+]
+
+[[package]]
 name = "finchpost-proto"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "finchpost-macros",
  "rustix",
  "serde",
  "serde_json",

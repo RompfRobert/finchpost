@@ -844,3 +844,44 @@ fn a_silent_connection_is_dropped() {
     );
     assert_ping(&dir, &daemon);
 }
+
+#[test]
+fn help_lists_the_actions_with_their_help_text() {
+    let out = output(
+        Command::new(env!("CARGO_BIN_EXE_finchpost"))
+            .arg("--help")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    let help = String::from_utf8_lossy(&out.stdout);
+    let listed = help.lines().any(|line| {
+        line.split_whitespace()
+            .eq("ping Check that the daemon is running".split_whitespace())
+    });
+    assert!(out.status.success() && listed, "{help}");
+}
+
+#[test]
+fn an_unknown_subcommand_or_none_is_a_usage_error() {
+    for args in [&["nope"][..], &[]] {
+        let out = output(
+            Command::new(env!("CARGO_BIN_EXE_finchpost"))
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    }
+}
+
+#[test]
+fn ping_with_bad_params_is_refused() {
+    let (_guard, dir) = data_dir();
+    let daemon = start(&dir);
+    let mut client = Raw::connect(&dir);
+    client.hello(PROTOCOL);
+    let reply = client.call(r#"{"jsonrpc":"2.0","id":4,"method":"ping","params":[]}"#);
+    assert_eq!(reply["error"]["code"], -32602);
+    let reply = client.call(r#"{"jsonrpc":"2.0","id":5,"method":"ping"}"#);
+    assert_eq!(reply["result"]["pid"], daemon.0.id());
+}

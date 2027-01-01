@@ -15,7 +15,7 @@ use std::time::Duration;
 use anyhow::Context;
 use finchpost_proto::rpc::{self, HelloReply, Request, Response, Version};
 use finchpost_proto::transport::{self, Listener, ServerStream};
-use finchpost_proto::{EXIT_ALREADY_RUNNING, PROTOCOL, Pong, paths};
+use finchpost_proto::{Action, AnyAction, EXIT_ALREADY_RUNNING, PROTOCOL, Ping, Pong, paths};
 use serde_json::Value;
 use tokio::io::BufReader;
 use tokio::sync::watch;
@@ -273,14 +273,21 @@ fn hello(line: &[u8], state: &watch::Sender<State>) -> Hello {
 }
 
 fn handle(request: Request) -> Response {
-    match request.method.as_str() {
-        "ping" => {
-            let pong = Pong {
-                pid: std::process::id(),
-                version: env!("CARGO_PKG_VERSION").into(),
-            };
-            Response::result(request.id, pong)
-        }
-        _ => Response::error(request.id, rpc::METHOD_NOT_FOUND, "unknown method"),
+    // No wildcard arm: an action without a handler must not compile.
+    match AnyAction::decode(&request.method, request.params) {
+        Ok(AnyAction::Ping(action)) => respond(request.id, action, ping),
+        Err((code, message)) => Response::error(request.id, code, message),
+    }
+}
+
+/// Holds every handler to the output type of its action.
+fn respond<A: Action>(id: Value, action: A, handler: fn(A) -> A::Output) -> Response {
+    Response::result(id, handler(action))
+}
+
+fn ping(Ping {}: Ping) -> Pong {
+    Pong {
+        pid: std::process::id(),
+        version: env!("CARGO_PKG_VERSION").into(),
     }
 }
