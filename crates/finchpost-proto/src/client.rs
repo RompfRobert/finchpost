@@ -195,7 +195,7 @@ impl Client {
         rpc::write_line(&mut self.stream, line)
             .await
             .map_err(Error::Io)?;
-        let line = rpc::read_line(&mut self.stream)
+        let line = rpc::read_line(&mut self.stream, rpc::MAX_REPLY)
             .await
             .map_err(Error::Io)?
             .ok_or_else(|| Error::Io(ErrorKind::UnexpectedEof.into()))?;
