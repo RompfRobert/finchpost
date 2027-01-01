@@ -7,7 +7,8 @@
 //!
 //! After a refused login, or a keychain that gave no password, the account is parked: only a
 //! request or `account add` tries again, also after a restart. Repeated wrong passwords get
-//! accounts locked, and each read of the keychain can prompt the user.
+//! accounts locked, and each read of the keychain can prompt the user. A keychain that cannot be
+//! reached at all was asked nothing: that is a failure like any other.
 //!
 //! A request ends a wait or a pause. It waits for a full pass that started after it: those that
 //! arrive during one share the next. A pass does not depend on anyone waiting for it, and only a
@@ -30,7 +31,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::imap::{Connection, TIMEOUT, default_tls};
 use crate::mime;
-use crate::secrets::Keychain;
+use crate::secrets::{Keychain, Unreachable};
 use crate::store::{Account, Login, Message, SharedStore, Store, with_store};
 use crate::sync::{Report, Syncer};
 
@@ -580,7 +581,8 @@ async fn watch(
     }
 }
 
-/// A full pass, and whether there was none because the keychain gave no password.
+/// A full pass, and whether there was none for a reason that parks the account: the keychain
+/// gave no password.
 async fn pass(
     store: &SharedStore,
     keychain: &Arc<Keychain>,
@@ -601,8 +603,9 @@ async fn pass(
     (ready.sync().await, false)
 }
 
-/// With the password from the keychain. The inner error says why the keychain gave none, and is
-/// recorded for `status`.
+/// With the password from the keychain. Why the keychain gave none is recorded for `status`. It
+/// is the inner error if that parks the account, and the outer one if the keychain could not be
+/// reached, which is tried again like a network failure.
 async fn new_syncer(store: &SharedStore, keychain: &Arc<Keychain>) -> Result<Result<Syncer>> {
     let Account { id, login, .. } = account(store).await?.context(NO_ACCOUNT)?;
     let (name, keychain) = (entry_name(&login), keychain.clone());
@@ -618,9 +621,13 @@ async fn new_syncer(store: &SharedStore, keychain: &Arc<Keychain>) -> Result<Res
     match password {
         Ok(password) => Ok(Ok(Syncer::new(store.clone(), id, login, password, tls))),
         Err(err) => {
+            let parked = !err.is::<Unreachable>();
             let error = format!("{err:#}");
             let recorded =
-                with_store(store, move |store| store.set_sync_error(id, &error, true)).await;
+                with_store(store, move |store| store.set_sync_error(id, &error, parked)).await;
+            if !parked {
+                return Err(recorded.err().unwrap_or(err));
+            }
             // Not `?`: a failure to record must not have the keychain asked again by itself.
             Ok(Err(recorded.err().unwrap_or(err)))
         }
@@ -640,6 +647,7 @@ mod tests {
     use finchpost_proto::rpc::{self, Response};
 
     use super::*;
+    use crate::secrets::Fault;
     use crate::store::{Body, Delta};
 
     const DEADLINE: Duration = Duration::from_secs(20);
@@ -811,10 +819,14 @@ mod tests {
         /// As after a daemon restart: a new engine on the same store, with this password in the
         /// keychain. The old engine must have no task left at work.
         fn restart(&mut self, password: &str) {
-            let store = Store::open(&self._tmp.path().join("data")).unwrap();
             let keychain = Keychain::Memory(Default::default());
             let password = Secret::new(password.into());
             keychain.set(&entry_name(&self.login()), &password).unwrap();
+            self.restart_with(keychain);
+        }
+
+        fn restart_with(&mut self, keychain: Keychain) {
+            let store = Store::open(&self._tmp.path().join("data")).unwrap();
             let busy = self.busy.clone();
             let hook: Busy = Arc::new(move || {
                 busy.fetch_add(1, Ordering::SeqCst);
@@ -874,6 +886,64 @@ mod tests {
         let request = world.sync();
         drop(world.accept().await);
         assert!(timeout(DEADLINE, request).await.unwrap().unwrap().is_err());
+    }
+
+    impl World {
+        /// Restarts with a keychain that has this fault, and the password behind it.
+        fn restart_faulty(&mut self, fault: Fault, password: &str) {
+            let then = Keychain::Memory(Default::default());
+            let password = Secret::new(password.into());
+            then.set(&entry_name(&self.login()), &password).unwrap();
+            let fault = std::sync::Mutex::new(Some(fault));
+            self.restart_with(Keychain::Faulty(fault, Box::new(then)));
+        }
+
+        async fn parked(&self) -> bool {
+            with_store(&self.engine.store, |store| store.parked())
+                .await
+                .unwrap()
+        }
+    }
+
+    /// As for a daemon that starts at login before the keyring does.
+    #[tokio::test]
+    async fn an_unreachable_keychain_is_tried_again_by_itself() {
+        let mut world = World::new().await;
+        world.seed(None).await;
+        world.restart_faulty(Fault::Unreachable, "right");
+        let intervals = &mut Arc::get_mut(&mut world.engine).unwrap().intervals;
+        intervals.retry = Duration::from_millis(20);
+        intervals.retry_max = Duration::from_millis(50);
+        world.engine.start().await;
+        let recorded = async {
+            loop {
+                if let Some(error) = world.account().await.last_error {
+                    return error;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let error = timeout(DEADLINE, recorded).await.expect("no error");
+        assert!(error.contains("not available"), "{error}");
+        assert!(!world.parked().await);
+
+        let Keychain::Faulty(fault, _) = &*world.engine.keychain else {
+            unreachable!()
+        };
+        *fault.lock().unwrap() = None;
+        drop(world.accept().await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_of_the_keychain_stays_parked_across_a_restart() {
+        let mut world = World::new().await;
+        world.seed(None).await;
+        world.restart_faulty(Fault::Get, "right");
+        assert!(world.sync().await.unwrap().is_err());
+        assert!(world.parked().await);
+
+        world.restart("right");
+        world.stays_away().await;
     }
 
     #[tokio::test]

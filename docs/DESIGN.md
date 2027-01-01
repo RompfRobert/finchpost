@@ -66,7 +66,7 @@ No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolt
 - **Read-only on the server until M2:** folders are opened with `EXAMINE` and bodies fetched with `BODY.PEEK[]`, so reading mail in Finchpost marks nothing as read.
 - All selectable folders, full mail, INBOX and newest first. QRESYNC, CONDSTORE only, or neither give the same result. After a UIDVALIDITY change the new copy of a folder is built next to the old one and swapped in. A message is identified by account and content hash, so its id survives moves and UID resets.
 - One task per account. It syncs everything, waits in IDLE on INBOX for up to 10 minutes (or polls at that interval without IDLE), and starts over. A change in INBOX syncs INBOX. Network failures back off from 5 s to 5 min.
-- A refused login, or a keychain that gives no password, **parks** the account, also across restarts: only `sync` or `account add` tries again. Repeated wrong passwords get accounts locked, and every keychain read can prompt the user.
+- A refused login, or a keychain that gives no password, **parks** the account, also across restarts: only `sync` or `account add` tries again. Repeated wrong passwords get accounts locked, and every keychain read can prompt the user. A keychain that cannot be reached at all (on Linux, no Secret Service yet when the daemon starts at login) parks nothing: it was asked nothing, so it is tried again like a network failure.
 - Waiting is not busy, so an on-demand daemon still exits. An INBOX that changes more than once a minute keeps it running.
 - Messages over 100 MB are skipped and counted in `status`. One bad message never stops a sync.
 - Plaintext connections are allowed to loopback addresses only.
@@ -97,7 +97,7 @@ The derive records name, help text (the doc comment), permission tier, output ty
 - SQLite (WAL) for accounts, folders, messages, threads, flags, categories, rules, outbox, audit log.
 - Raw messages as content-addressed files (zstd-compressed), parsed on demand.
 - tantivy index for full text; query syntax like Outlook/Gmail: `from:alice has:attachment after:2026-01-01 "invoice"`.
-- Credentials only in the OS keychain (`keyring` crate: Secret Service, macOS Keychain, Windows Credential Manager).
+- Credentials only in the OS keychain (`keyring-core` with one store crate per OS: Secret Service, macOS Keychain, Windows Credential Manager).
 
 ## 6. Protocols and providers
 
@@ -181,7 +181,7 @@ Built on `rmcp`. Tools are generated from the Action registry (`search`, `read`,
 | Search | `tantivy` |
 | Storage | `rusqlite` with bundled SQLite |
 | HTML sanitising | `ammonia` |
-| Credentials | `keyring` |
+| Credentials | `keyring-core` |
 | CLI | `clap` |
 | MCP | `rmcp` |
 | GUI | `tauri` v2 + `leptos` |
@@ -220,7 +220,7 @@ See [ROADMAP.md](../ROADMAP.md).
 Decided:
 
 - Name: Finchpost, from finch (a small, quick bird) and post (mail). The project was first called Pigeon.
-- Daemon lifecycle: started on demand and exiting when idle by default, always on as an opt-in setting later.
+- Daemon lifecycle: started on demand and exiting when idle by default, always on as an opt-in setting.
 - Version mismatch: a newer client replaces an unused daemon; an older client never replaces a newer one (§5).
 - Action definitions live in `finchpost-proto`, not in the core, so that clients do not link the engine (§5).
 - Command names: mail verbs are one word, management commands are grouped (§5).

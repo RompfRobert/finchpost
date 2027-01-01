@@ -720,10 +720,11 @@ name = "finchpost-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "apple-native-keyring-store",
  "finchpost-proto",
  "io-imap",
  "io-sasl",
- "keyring",
+ "keyring-core",
  "mail-parser",
  "proptest",
  "rusqlite",
@@ -735,6 +736,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "windows-native-keyring-store",
+ "zbus-secret-service-keyring-store",
  "zstd",
 ]
 
@@ -1242,18 +1245,6 @@ dependencies = [
  "futures-util",
  "tokio",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "keyring"
-version = "4.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2270074a3d26bcac93c1dc5d2845eb4c089e8d761ccf6e0ea266a16004640627"
-dependencies = [
- "apple-native-keyring-store",
- "keyring-core",
- "windows-native-keyring-store",
- "zbus-secret-service-keyring-store",
 ]
 
 [[package]]

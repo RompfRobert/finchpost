@@ -5,12 +5,13 @@
 
 #[cfg(debug_assertions)]
 use std::collections::HashMap;
+use std::sync::Arc;
 #[cfg(debug_assertions)]
 use std::sync::Mutex;
 
 use anyhow::{Result, anyhow};
 use finchpost_proto::Secret;
-use keyring::{Entry, Error};
+use keyring_core::{CredentialStore, Entry, Error};
 
 const SERVICE: &str = "finchpost";
 
@@ -19,7 +20,30 @@ pub enum Keychain {
     /// Forgotten when the process ends. Only in debug builds, for tests.
     #[cfg(debug_assertions)]
     Memory(Mutex<HashMap<String, String>>),
+    /// Reads fail as long as there is a [`Fault`], and then come from the other keychain.
+    #[cfg(all(test, debug_assertions))]
+    Faulty(Mutex<Option<Fault>>, Box<Keychain>),
 }
+
+#[cfg(all(test, debug_assertions))]
+#[derive(Clone, Copy)]
+pub enum Fault {
+    Unreachable,
+    Get,
+}
+
+/// The store of the OS could not be set up. Nothing was asked of the user, so trying again is
+/// harmless, unlike after any other failure.
+#[derive(Debug)]
+pub(crate) struct Unreachable(String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the OS keychain is not available: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unreachable {}
 
 impl Keychain {
     /// The OS keychain. A debug build takes `FINCHPOST_KEYCHAIN=memory` to stay away from it.
@@ -47,6 +71,8 @@ impl Keychain {
                 lock(map).insert(name.to_owned(), password.expose().to_owned());
                 Ok(())
             }
+            #[cfg(all(test, debug_assertions))]
+            Self::Faulty(_, then) => then.set(name, password),
         }
     }
 
@@ -60,6 +86,12 @@ impl Keychain {
             },
             #[cfg(debug_assertions)]
             Self::Memory(map) => Ok(lock(map).get(name).cloned().map(Secret::new)),
+            #[cfg(all(test, debug_assertions))]
+            Self::Faulty(fault, then) => match *fault.lock().unwrap() {
+                Some(Fault::Unreachable) => Err(Unreachable("no bus".into()).into()),
+                Some(Fault::Get) => Err(anyhow!("the OS keychain failed: access denied")),
+                None => then.get(name),
+            },
         }
     }
 
@@ -75,6 +107,8 @@ impl Keychain {
                 lock(map).remove(name);
                 Ok(())
             }
+            #[cfg(all(test, debug_assertions))]
+            Self::Faulty(_, then) => then.delete(name),
         }
     }
 }
@@ -88,14 +122,43 @@ fn lock(
 }
 
 fn entry(name: &str) -> Result<Entry> {
-    // `Entry::new` only says that there is no store, not why.
-    if let Err(err) = Entry::store_status() {
-        return Err(anyhow!("the OS keychain is not available: {err}"));
-    }
+    connect(open_os_store)?;
     Entry::new(SERVICE, name).map_err(hidden)
 }
 
-/// Only the message: some `keyring` errors hold the password's bytes, which `Debug` would print.
+/// Makes the store the default one, unless there is one. A failure is not kept: the next call
+/// tries again, as the keyring may start after the daemon.
+fn connect(open: impl FnOnce() -> keyring_core::Result<Arc<CredentialStore>>) -> Result<()> {
+    if keyring_core::get_default_store().is_none() {
+        let store = open().map_err(|err| Unreachable(err.to_string()))?;
+        keyring_core::set_default_store(store);
+    }
+    Ok(())
+}
+
+// None of these prompts: the Secret Service one only connects to the session bus and opens a
+// session, and the others cannot fail. Unlocking is asked for when an entry is used.
+
+#[cfg(target_os = "macos")]
+fn open_os_store() -> keyring_core::Result<Arc<CredentialStore>> {
+    Ok(apple_native_keyring_store::keychain::Store::new()?)
+}
+
+#[cfg(target_os = "windows")]
+fn open_os_store() -> keyring_core::Result<Arc<CredentialStore>> {
+    Ok(windows_native_keyring_store::Store::new()?)
+}
+
+#[cfg(all(
+    unix,
+    not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+))]
+fn open_os_store() -> keyring_core::Result<Arc<CredentialStore>> {
+    Ok(zbus_secret_service_keyring_store::Store::new()?)
+}
+
+/// Only the message: some `keyring_core` errors hold the password's bytes, which `Debug` would
+/// print.
 fn hidden(err: Error) -> anyhow::Error {
     anyhow!("the OS keychain failed: {err}")
 }
@@ -141,9 +204,20 @@ mod tests {
         assert!(from(Some("mem")).is_err());
     }
 
+    // The only test that sets the default store, which is global. Never with `open_os_store`.
+    #[test]
+    fn a_store_that_could_not_be_set_up_is_tried_again() {
+        let err = connect(|| Err(Error::PlatformFailure("no bus".into()))).unwrap_err();
+        assert!(err.is::<Unreachable>(), "{err:?}");
+        assert!(err.to_string().contains("no bus"), "{err}");
+        connect(|| Ok(keyring_core::mock::Store::new()?)).unwrap();
+        connect(|| panic!("the store is set up already")).unwrap();
+        keyring_core::unset_default_store();
+    }
+
     #[test]
     fn a_keychain_error_does_not_print_the_password() {
-        let err = hidden(keyring::Error::BadEncoding(b"hunter2".to_vec()));
+        let err = hidden(Error::BadEncoding(b"hunter2".to_vec()));
         let shown = format!("{err} {err:#} {err:?}");
         assert!(
             !shown.contains("hunter2") && !shown.contains("104, 117"),
