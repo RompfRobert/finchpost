@@ -55,7 +55,7 @@ No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolt
                          GUI (Tauri v2)      CLI `finchpost`     MCP `finchpost mcp`
 ```
 
-- **`finchpostd`** is the single owner of the store and the network connections. It runs in the background (started by the GUI or CLI on demand, or as a user service), keeps IMAP IDLE / JMAP push open and applies rules to new mail.
+- **`finchpostd`** is the single owner of the store and the network connections. By default any client starts it on demand, and it exits when idle with no clients connected. An opt-in setting keeps it running from login as a user service. While running, it keeps IMAP IDLE / JMAP push open and applies rules to new mail. While it is stopped, nothing that depends on it happens: no new mail, local rules, snooze or scheduled sends until the next start.
 - **Clients** talk to it over local JSON-RPC: Unix socket on Linux/macOS, named pipe on Windows. The protocol is the Action registry serialised, so it is also a stable API for scripts.
 - **Events:** clients subscribe to change events (new mail, flag changed, rule fired), so the GUI updates live when an agent acts through the CLI.
 - **Offline:** every mutation is applied locally first and queued for the server; conflicts resolve with server state winning, logged.
@@ -196,10 +196,10 @@ See [ROADMAP.md](../ROADMAP.md).
 ## 14. Open decisions
 
 - GUI frontend: Leptos vs Svelte.
-- Daemon lifecycle: always-on user service vs started on demand and exiting when idle.
 - Rules default: local vs server-side when both are available.
 
 Decided:
 
 - Name: Finchpost, from finch (a small, quick bird) and post (mail). The project was first called Pigeon.
+- Daemon lifecycle: started on demand and exiting when idle by default, always on as an opt-in setting later.
 - License: AGPL-3.0-or-later, so that distributed or network-hosted forks stay open source. `sieve-rs` is AGPL-3.0-only, so builds that include it are effectively AGPLv3.

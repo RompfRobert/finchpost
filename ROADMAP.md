@@ -9,10 +9,11 @@ This is the only copy of the roadmap. The reasoning behind it lives in [docs/DES
 Done when: `finchpost ping` round-trips through `finchpostd` on Linux, macOS and Windows.
 
 - [x] Final name: Finchpost
-- [ ] **Decide:** daemon lifecycle, either an always-on user service or started on demand and exiting when idle
+- [x] Daemon lifecycle: on demand by default, always on as an opt-in setting later (§5)
 - [ ] Cargo workspace with the crates in §11
 - [ ] Action registry and `#[derive(Action)]` macro (§5)
 - [ ] JSON-RPC over Unix socket (Linux, macOS) and named pipe (Windows)
+- [ ] Clients start `finchpostd` when it is not running; it exits when idle with no clients connected
 - [ ] `ping` action, generated into the CLI from its definition
 - [ ] CI on all three platforms: build, test, lint, format
 - [ ] Build and test commands added to [CLAUDE.md](CLAUDE.md)
@@ -25,6 +26,7 @@ Done when: a daily inbox is readable offline from the CLI.
 - [ ] Credentials in the OS keychain
 - [ ] IMAP sync for one account, including CONDSTORE/QRESYNC and UID validity changes
 - [ ] IMAP IDLE for new mail
+- [ ] Opt-in setting to keep `finchpostd` running in the background, started at login on all three platforms
 - [ ] Threading
 - [ ] `finchpost ls`, `read`, `thread`, `sync`, `status`, all with `--json`
 - [ ] Sync tests in CI against a local Dovecot or Stalwart, including property tests
