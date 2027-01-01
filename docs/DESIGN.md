@@ -183,15 +183,7 @@ docs/
 
 ## 12. Roadmap
 
-| Milestone | Scope | Done when |
-|---|---|---|
-| **M0 Skeleton** | Workspace, Action registry + derive macro, JSON-RPC, CI on Linux/macOS/Windows | `pigeon ping` round-trips through `pigeond` on all three OSes |
-| **M1 Read** | One IMAP account, sync to SQLite + blobs, `ls`/`read`/`thread`, IDLE | Daily inbox readable offline from the CLI |
-| **M2 Act** | Flags, move, archive, categories, search, SMTP send, drafts, outbox; MCP server; permission tiers, approval queue, audit log | An agent can triage the inbox safely through MCP |
-| **M3 GUI** | Three-pane Tauri app, conversation view, composer, live updates | Usable as the only mail client for a week |
-| **M4 Rules** | Rule model → Sieve, local engine, ManageSieve, dry-run, GUI rule editor | Outlook-style rules from all three faces |
-| **M5 Polish** | JMAP, multiple accounts, snooze, schedule send, Quick Steps, search folders, signed installers | First public release |
-| **Later** | CalDAV/CardDAV, OAuth providers, PGP/S-MIME | |
+See [ROADMAP.md](../ROADMAP.md).
 
 ## 13. Hard parts and risks
 
@@ -204,7 +196,10 @@ docs/
 ## 14. Open decisions
 
 - Name (Pigeon is a placeholder).
-- License: AGPL-3.0 (keeps forks open), GPL-3.0, or MIT/Apache-2.0.
 - GUI frontend: Leptos vs Svelte.
 - Daemon lifecycle: always-on user service vs started on demand and exiting when idle.
 - Rules default: local vs server-side when both are available.
+
+Decided:
+
+- License: AGPL-3.0-or-later, so that distributed or network-hosted forks stay open source. `sieve-rs` is AGPL-3.0-only, so builds that include it are effectively AGPLv3.

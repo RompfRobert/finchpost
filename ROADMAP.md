@@ -1,0 +1,90 @@
+# Pigeon roadmap
+
+This is the only copy of the roadmap. The reasoning behind it lives in [docs/DESIGN.md](docs/DESIGN.md); section numbers (§) below refer to that document.
+
+**Current milestone: M0.** Milestones are done in order, and each one is finished only when its "Done when" line is true. Items marked **Decide** are open questions that block the milestone they sit in.
+
+## M0: Skeleton
+
+Done when: `pigeon ping` round-trips through `pigeond` on Linux, macOS and Windows.
+
+- [ ] **Decide:** final name, before anything is published. `pigeon`, `pigeon-cli` and `pigeon-core` are already taken on crates.io.
+- [ ] **Decide:** daemon lifecycle, either an always-on user service or started on demand and exiting when idle
+- [ ] Cargo workspace with the crates in §11
+- [ ] Action registry and `#[derive(Action)]` macro (§5)
+- [ ] JSON-RPC over Unix socket (Linux, macOS) and named pipe (Windows)
+- [ ] `ping` action, generated into the CLI from its definition
+- [ ] CI on all three platforms: build, test, lint, format
+- [ ] Build and test commands added to [CLAUDE.md](CLAUDE.md)
+
+## M1: Read
+
+Done when: a daily inbox is readable offline from the CLI.
+
+- [ ] SQLite store and content-addressed blob store; every table that needs it carries an account id from the start, although multiple accounts only arrive in M5
+- [ ] Credentials in the OS keychain
+- [ ] IMAP sync for one account, including CONDSTORE/QRESYNC and UID validity changes
+- [ ] IMAP IDLE for new mail
+- [ ] Threading
+- [ ] `pigeon ls`, `read`, `thread`, `sync`, `status`, all with `--json`
+- [ ] Sync tests in CI against a local Dovecot or Stalwart, including property tests
+
+## M2: Act
+
+Done when: an agent can triage the inbox safely through MCP.
+
+- [ ] **Decide:** how CLI callers get a permission tier. An agent with shell access can run `pigeon approve` or `pigeon reply --send` as the user, so the MCP limits alone do not contain it.
+- [ ] Human-only approval. Generating every action into every face would also create an MCP `approve` tool, and an agent could then approve its own sends. The registry needs a way to exclude such actions.
+- [ ] Permission tiers and token scoping (§8)
+- [ ] Approval queue and `pigeon approve`
+- [ ] Audit log, `pigeon log`, and undo for reversible actions
+- [ ] Rate limits on destructive and outbound actions; no hard delete through MCP
+- [ ] Flags, move, archive, categories
+- [ ] Offline mutation queue and conflict handling
+- [ ] Full-text search and query syntax
+- [ ] Drafts, outbox, SMTP send
+- [ ] MCP server (`pigeon mcp`) generated from the registry, with message bodies marked as untrusted
+
+## M3: GUI
+
+Done when: Pigeon is usable as the only mail client for a week.
+
+- [ ] **Decide:** frontend, Leptos or Svelte
+- [ ] Three-pane Tauri app with light and dark themes
+- [ ] Conversation view, toggleable per folder
+- [ ] Sanitised, sandboxed HTML mail with remote content blocked by default
+- [ ] Composer: plain text first, Markdown, optional HTML output
+- [ ] Live updates when the CLI or an agent changes something
+- [ ] Approval queue in the GUI
+- [ ] Every action on the keyboard, plus a command palette
+- [ ] Cold start under 300 ms, measured
+
+## M4: Rules
+
+Done when: Outlook-style rules work from all three faces.
+
+- [ ] **Decide:** whether rules default to local or server-side when both are available. §7 currently prefers the server, while §14 lists it as open.
+- [ ] Rule model (conditions, actions, exceptions) compiled to Sieve
+- [ ] Local rules engine in `pigeond`
+- [ ] Server-side rules through ManageSieve
+- [ ] Dry run: `pigeon rule test`
+- [ ] GUI rule editor
+- [ ] Raw Sieve for power users
+
+## M5: Polish
+
+Done when: the first public release is out.
+
+- [ ] **Decide:** whether JMAP should move earlier. §6 gives it the same priority as IMAP, but it is scheduled here.
+- [ ] JMAP
+- [ ] Multiple accounts
+- [ ] Snooze, schedule send
+- [ ] Quick Steps
+- [ ] Search folders
+- [ ] Signed installers on all three platforms (Apple notarisation, Windows certificate)
+
+## Later
+
+- CalDAV and CardDAV
+- Gmail and Microsoft 365 through a user-supplied OAuth client
+- PGP and S/MIME
