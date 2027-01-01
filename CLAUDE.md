@@ -18,10 +18,11 @@ cargo build --workspace     # required first: CLI tests use the finchpostd binar
 cargo test --workspace
 ```
 
-To lint the Windows code from another OS (it can only be run on Windows), once `rustup target add x86_64-pc-windows-msvc` has been done:
+To lint part of the Windows code from another OS (it can only be run on Windows), once `rustup target add x86_64-pc-windows-msvc` has been done. The core, the daemon and the CLI tests compile C code that needs a Windows toolchain, so only CI lints them for Windows:
 
 ```sh
-cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cargo clippy -p finchpost-proto -p finchpost-macros --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cargo clippy -p finchpost-cli --target x86_64-pc-windows-msvc -- -D warnings
 ```
 
 ## Adding an action

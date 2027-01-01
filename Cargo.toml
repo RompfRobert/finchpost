@@ -10,15 +10,36 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+finchpost-core = { path = "crates/finchpost-core" }
 finchpost-macros = { path = "crates/finchpost-macros" }
 finchpost-proto = { path = "crates/finchpost-proto" }
 anyhow = "1.0.106"
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 clap = { version = "4.6.10", features = ["derive"] }
+io-imap = { version = "0.12.0", default-features = false, features = [
+    "std",
+    "url",
+    "scram",
+] }
+io-sasl = { version = "0.3.0", default-features = false }
+keyring = "4.2.0"
+mail-parser = { version = "1.1.2", features = ["full_encoding"] }
 proc-macro2 = "1.0.113"
+proptest = "1.12.0"
 quote = "1.0.47"
+rpassword = "8.0.0"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustix = { version = "1.1.7", features = ["process"] }
+# ring only: the default features would build aws-lc.
+rustls = { version = "0.23.49", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
+rustls-platform-verifier = "0.7.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"
+sha2 = "0.11.3"
 syn = { version = "3.0.15", default-features = false, features = [
     "derive",
     "parsing",
@@ -26,7 +47,13 @@ syn = { version = "3.0.15", default-features = false, features = [
 ] }
 tempfile = "3.27.0"
 tokio = "1.55.1"
+tokio-rustls = { version = "0.26.6", default-features = false, features = [
+    "ring",
+    "tls12",
+] }
+url = "2.5.9"
 windows-sys = "0.101.0"
+zstd = "0.14.6"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

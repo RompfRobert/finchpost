@@ -13,8 +13,12 @@ include-dev = true
 allow = [
     "AGPL-3.0-or-later", # our own crates
     "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
     "MIT",
     "Unicode-3.0",
+    "Zlib",
 ]
 
 [advisories]
