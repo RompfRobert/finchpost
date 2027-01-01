@@ -4,8 +4,9 @@
 
 pub mod proxy;
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The password of every user of the test server.
@@ -28,11 +29,14 @@ pub fn server(var: &str) -> Option<SocketAddr> {
 
 /// A user nobody else has: the server accepts any name and keeps its mail between test runs.
 pub fn user(test: &str) -> String {
+    // The clock can give two threads the same time.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    format!("{test}-{}-{nanos}@example.org", std::process::id())
+    format!("{test}-{}-{nanos}-{n}@example.org", std::process::id())
 }
 
 /// A second, plain-text session that seeds and changes mail, as another mail client would.
@@ -71,6 +75,31 @@ impl Client {
         socket.write_all(message).unwrap();
         socket.write_all(b"\r\n").unwrap();
         self.finish(&tag);
+    }
+
+    /// `(uid, flags, bytes)` of every message in the open folder, without marking any as seen.
+    pub fn messages(&mut self) -> Vec<(u32, Vec<String>, Vec<u8>)> {
+        let tag = self.send("UID FETCH 1:* (UID FLAGS BODY.PEEK[])");
+        let mut messages = Vec::new();
+        loop {
+            let line = self.line();
+            if let Some(status) = line.strip_prefix(&format!("{tag} ")) {
+                assert!(status.starts_with("OK"), "{status}");
+                return messages;
+            }
+            // A line that ends in `{n}` is followed by exactly `n` bytes of the message.
+            let literal = line.strip_suffix('}').and_then(|l| l.rsplit_once('{'));
+            let Some((head, size)) = literal else {
+                continue;
+            };
+            let mut raw = vec![0; size.parse().unwrap()];
+            self.stream.read_exact(&mut raw).unwrap();
+            let after = |name: &str| head.split_once(name).unwrap().1;
+            let uid = after("UID ").split(' ').next().unwrap().parse().unwrap();
+            let flags = after("FLAGS (").split(')').next().unwrap();
+            let flags = flags.split_whitespace().filter(|f| *f != "\\Recent");
+            messages.push((uid, flags.map(str::to_owned).collect(), raw));
+        }
     }
 
     fn send(&mut self, command: &str) -> String {
