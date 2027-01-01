@@ -10,7 +10,7 @@ Done when: `finchpost ping` round-trips through `finchpostd` on Linux, macOS and
 
 - [x] Final name: Finchpost
 - [x] Daemon lifecycle: on demand by default, always on as an opt-in setting later (§5)
-- [ ] Cargo workspace with the crates in §11
+- [ ] Cargo workspace with the crates M0 needs (§11)
 - [ ] Action registry and `#[derive(Action)]` macro (§5)
 - [ ] JSON-RPC over Unix socket (Linux, macOS) and named pipe (Windows)
 - [ ] Clients start `finchpostd` when it is not running; it exits when idle with no clients connected

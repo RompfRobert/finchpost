@@ -4,10 +4,19 @@ Cross-platform, local-first mail client in Rust. One engine (`finchpostd`) with 
 
 `AGENTS.md` is a symlink to this file. Edit `CLAUDE.md` only.
 
-**Status: design phase, no code yet.** There are no build or test commands until M0 creates them; add them here when it does.
+**Status: M0 in progress.** So far `finchpost ping` works against a manually started `finchpostd` on Unix.
 
 - [docs/DESIGN.md](docs/DESIGN.md): vision, architecture, agent safety. Read it before designing anything.
 - [ROADMAP.md](ROADMAP.md): milestones and open decisions. Check the current milestone before starting work.
+
+## Commands
+
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --workspace     # required first: CLI tests use the finchpostd binary
+cargo test --workspace
+```
 
 ## Rules that must hold
 
