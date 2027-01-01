@@ -12,10 +12,10 @@ Done when: `finchpost ping` round-trips through `finchpostd` on Linux, macOS and
 - [x] Daemon lifecycle: on demand by default, always on as an opt-in setting later (§5)
 - [ ] Cargo workspace with the crates M0 needs (§11)
 - [ ] Action registry and `#[derive(Action)]` macro (§5)
-- [ ] JSON-RPC over Unix socket (Linux, macOS) and named pipe (Windows)
-- [ ] Clients start `finchpostd` when it is not running; it exits when idle with no clients connected
+- [x] JSON-RPC over Unix socket (Linux, macOS) and named pipe (Windows)
+- [x] Clients start `finchpostd` when it is not running; it exits when idle with no clients connected
 - [ ] `ping` action, generated into the CLI from its definition
-- [ ] CI on all three platforms: build, test, lint, format
+- [x] CI on all three platforms: build, test, lint, format
 - [x] Build and test commands added to [CLAUDE.md](CLAUDE.md)
 
 ## M1: Read

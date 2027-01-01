@@ -4,7 +4,7 @@ Cross-platform, local-first mail client in Rust. One engine (`finchpostd`) with 
 
 `AGENTS.md` is a symlink to this file. Edit `CLAUDE.md` only.
 
-**Status: M0 in progress.** So far `finchpost ping` works against a manually started `finchpostd` on Linux, macOS and Windows.
+**Status: M0 in progress.** So far `finchpost ping` works on Linux, macOS and Windows, starting `finchpostd` when needed; it exits when idle.
 
 - [docs/DESIGN.md](docs/DESIGN.md): vision, architecture, agent safety. Read it before designing anything.
 - [ROADMAP.md](ROADMAP.md): milestones and open decisions. Check the current milestone before starting work.

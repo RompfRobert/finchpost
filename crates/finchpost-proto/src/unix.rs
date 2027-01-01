@@ -42,12 +42,8 @@ impl Listener {
     /// Removes a leftover socket first, so the caller must hold the daemon lock.
     /// Must be called inside a tokio runtime.
     pub fn bind(dir: &Path) -> io::Result<Listener> {
-        let path = socket_path(dir)?;
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        UnixListener::bind(path).map(Listener)
+        remove_socket(dir)?;
+        UnixListener::bind(socket_path(dir)?).map(Listener)
     }
 
     /// The next connection from the current user. Others are closed unanswered.
@@ -60,6 +56,17 @@ impl Listener {
         }
     }
 }
+
+/// Removes the socket, if there is one. The caller must hold the daemon lock.
+pub fn remove_socket(dir: &Path) -> io::Result<()> {
+    match fs::remove_file(socket_path(dir)?) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Windows only.
+pub fn clear_std_handles() {}
 
 /// Prepares the data directory and connects to the daemon serving it.
 pub async fn connect(dir: &Path) -> io::Result<ClientStream> {

@@ -20,6 +20,9 @@ use windows_sys::Win32::Security::{
     EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
     TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
+use windows_sys::Win32::System::Console::{
+    STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::paths;
@@ -82,6 +85,22 @@ impl Listener {
         // pipe. If this fails, `current` stays connected and the next call hands it out.
         let next = create(&self.name, &self.user)?;
         Ok(std::mem::replace(&mut self.current, next))
+    }
+}
+
+/// A pipe name goes away with its last handle, so there is nothing to remove.
+pub fn remove_socket(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// For a daemon started without handle inheritance. std still hands it the numbers of the
+/// client's handles, which are invalid here, or later name something else. Must be called before
+/// anything prints or opens a file.
+pub fn clear_std_handles() {
+    for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: only changes which handle the process counts as standard. Null means none,
+        // which std treats as a closed stream. Nothing has taken the old value yet.
+        unsafe { SetStdHandle(which, null_mut()) };
     }
 }
 

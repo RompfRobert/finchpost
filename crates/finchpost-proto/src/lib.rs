@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub mod client;
 pub mod paths;
 pub mod rpc;
+pub mod spawn;
 #[cfg_attr(unix, path = "unix.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 pub mod transport;

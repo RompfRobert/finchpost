@@ -42,6 +42,10 @@ pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
 /// The `hello` protocol numbers differ. `data` holds the daemon's [`Version`].
 pub const VERSION_MISMATCH: i64 = -32001;
+/// An unused daemon's reply to a `hello` with a newer protocol: it is exiting, so that the client
+/// can start its own version. `data` holds the daemon's [`Version`]. Part of the frozen `hello`
+/// contract: neither the code nor the shape may change.
+pub const RETIRING: i64 = -32002;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
@@ -120,7 +124,7 @@ pub struct RpcError {
 // The `hello` shapes are frozen so that any two versions can talk this far.
 // Unknown fields must stay ignored.
 
-/// Parameters of `hello`, and the data of a [`VERSION_MISMATCH`] error.
+/// Parameters of `hello`, and the data of a [`VERSION_MISMATCH`] or [`RETIRING`] error.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Version {
     pub protocol: u32,

@@ -57,6 +57,7 @@ No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolt
 
 - **`finchpostd`** is the single owner of the store and the network connections. By default any client starts it on demand, and it exits when idle with no clients connected. An opt-in setting keeps it running from login as a user service. While running, it keeps IMAP IDLE / JMAP push open and applies rules to new mail. While it is stopped, nothing that depends on it happens: no new mail, local rules, snooze or scheduled sends until the next start.
 - **Clients** talk to it over local JSON-RPC: Unix socket on Linux/macOS, named pipe on Windows. The protocol is the Action registry serialised, so it is also a stable API for scripts.
+- **Version mismatch:** a client that is newer than the running daemon replaces it if no other client is connected, and otherwise asks the user to close the others. An older client never replaces a newer daemon; it is told to restart or update.
 - **Events:** clients subscribe to change events (new mail, flag changed, rule fired), so the GUI updates live when an agent acts through the CLI.
 - **Offline:** every mutation is applied locally first and queued for the server; conflicts resolve with server state winning, logged.
 
@@ -202,4 +203,5 @@ Decided:
 
 - Name: Finchpost, from finch (a small, quick bird) and post (mail). The project was first called Pigeon.
 - Daemon lifecycle: started on demand and exiting when idle by default, always on as an opt-in setting later.
+- Version mismatch: a newer client replaces an unused daemon; an older client never replaces a newer one (§5).
 - License: AGPL-3.0-or-later, so that distributed or network-hosted forks stay open source. `sieve-rs` is AGPL-3.0-only, so builds that include it are effectively AGPLv3.

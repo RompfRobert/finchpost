@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use finchpost_proto::client::{Client, Error};
-use finchpost_proto::{Pong, paths};
+use finchpost_proto::{Pong, paths, spawn};
 
 #[derive(Parser)]
 #[command(name = "finchpost", version, about = "Finchpost mail client")]
@@ -33,24 +33,22 @@ fn main() -> ExitCode {
     };
     eprintln!("finchpost: {error:#}");
     ExitCode::from(match error.downcast_ref::<Error>() {
-        Some(Error::Unavailable(_)) => {
-            eprintln!("Start it with `finchpostd`.");
-            3
-        }
-        Some(Error::Mismatch(_)) => 4,
+        Some(Error::Unavailable(_)) => 3,
+        Some(Error::Mismatch(_) | Error::Retiring(_) | Error::Outdated(_)) => 4,
         _ => 1,
     })
 }
 
 fn run(cli: &Cli) -> anyhow::Result<()> {
     let dir = paths::data_dir()?;
+    let daemon = spawn::daemon_path()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     match cli.command {
         Command::Ping => {
             let pong: Pong = runtime.block_on(async {
-                let mut client = Client::connect(&dir).await?;
+                let mut client = Client::connect_or_start(&dir, &daemon).await?;
                 client.call("ping", serde_json::json!({})).await
             })?;
             // Unlike `println!`, does not panic when stdout is closed.
