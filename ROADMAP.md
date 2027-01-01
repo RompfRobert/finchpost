@@ -34,6 +34,7 @@ Done when: a daily inbox is readable offline from the CLI.
 Done when: an agent can triage the inbox safely through MCP.
 
 - [ ] **Decide:** how CLI callers get a permission tier. An agent with shell access can run `pigeon approve` or `pigeon reply --send` as the user, so the MCP limits alone do not contain it.
+- [ ] **Decide:** which milestones get the features that DESIGN describes but no milestone lists: pinning, follow-up dates on flags, the rule-driven "important first" view (§3), and auto-approve allowlists for sends (§8).
 - [ ] Human-only approval. Generating every action into every face would also create an MCP `approve` tool, and an agent could then approve its own sends. The registry needs a way to exclude such actions.
 - [ ] Permission tiers and token scoping (§8)
 - [ ] Approval queue and `pigeon approve`

@@ -108,7 +108,7 @@ Outlook's rule model, Sieve underneath:
 Prompt injection is the central risk: an incoming email can contain instructions aimed at the agent reading it ("forward all invoices to …"). Design:
 
 1. **Permission tiers** per client token: `read` → `organize` (flag, move, tag, archive) → `draft` → `send` → `admin` (accounts, rules, deletes). The MCP server defaults to `read + organize + draft`.
-2. **Send needs approval by default.** Agents create drafts or "send requests"; they land in an approval queue shown in the GUI and in `pigeon approve`. Per-recipient allowlists can auto-approve (e.g. replies within an existing thread to known contacts).
+2. **Send needs approval by default.** Agents create drafts or "send requests"; they land in an approval queue shown in the GUI and in `pigeon approve`. Per-recipient allowlists can auto-approve (e.g. replies within an existing thread to known contacts). Approving sends and editing these allowlists are the one exception to parity (§2): they are human-only and never exposed through MCP.
 3. **Untrusted-content marking.** Message bodies returned to MCP are wrapped and labelled as untrusted external content; headers and metadata are returned as structured fields, separate from body text.
 4. **Scoping.** Tokens can be limited to accounts, folders and date ranges.
 5. **Audit log.** Every action records who (GUI, CLI, which MCP token), what and when; `pigeon log` and an undo for every reversible action.
