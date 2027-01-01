@@ -18,6 +18,8 @@ cargo build --workspace     # required first: CLI tests use the finchpostd binar
 cargo test --workspace
 ```
 
+The IMAP tests need Dovecot in a container (`docker` CLI, any engine): run `eval "$(tests/dovecot/up.sh)"` before `cargo test` and `tests/dovecot/up.sh down` after. Without it they are skipped, except on Linux CI. Tests never touch the OS keychain: use `Keychain::Memory`, or `FINCHPOST_KEYCHAIN=memory` (debug builds) for the daemon.
+
 To lint part of the Windows code from another OS (it can only be run on Windows), once `rustup target add x86_64-pc-windows-msvc` has been done. The core, the daemon and the CLI tests compile C code that needs a Windows toolchain, so only CI lints them for Windows:
 
 ```sh

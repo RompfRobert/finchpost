@@ -33,6 +33,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Before the tests: the CLI tests run the finchpostd binary.
       - run: cargo build --workspace --locked
+      # For the IMAP tests, which fail on Linux CI without it. Sets FINCHPOST_TEST_*.
+      - if: runner.os == 'Linux'
+        run: tests/dovecot/up.sh
       - run: cargo test --workspace --locked
 
   check:
