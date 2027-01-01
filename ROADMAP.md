@@ -2,7 +2,7 @@
 
 This is the only copy of the roadmap. The reasoning behind it lives in [docs/DESIGN.md](docs/DESIGN.md); section numbers (§) below refer to that document.
 
-**Current milestone: M0.** Milestones are done in order, and each one is finished only when its "Done when" line is true. Items marked **Decide** are open questions that block the milestone they sit in.
+**Current milestone: M1.** Milestones are done in order, and each one is finished only when its "Done when" line is true. Items marked **Decide** are open questions that block the milestone they sit in.
 
 ## M0: Skeleton
 
@@ -10,18 +10,19 @@ Done when: `finchpost ping` round-trips through `finchpostd` on Linux, macOS and
 
 - [x] Final name: Finchpost
 - [x] Daemon lifecycle: on demand by default, always on as an opt-in setting later (§5)
-- [ ] Cargo workspace with the crates in §11
-- [ ] Action registry and `#[derive(Action)]` macro (§5)
-- [ ] JSON-RPC over Unix socket (Linux, macOS) and named pipe (Windows)
-- [ ] Clients start `finchpostd` when it is not running; it exits when idle with no clients connected
-- [ ] `ping` action, generated into the CLI from its definition
-- [ ] CI on all three platforms: build, test, lint, format
-- [ ] Build and test commands added to [CLAUDE.md](CLAUDE.md)
+- [x] Cargo workspace with the crates M0 needs (§11)
+- [x] Action registry and `#[derive(Action)]` macro (§5)
+- [x] JSON-RPC over Unix socket (Linux, macOS) and named pipe (Windows)
+- [x] Clients start `finchpostd` when it is not running; it exits when idle with no clients connected
+- [x] `ping` action, generated into the CLI from its definition
+- [x] CI on all three platforms: build, test, lint, format
+- [x] Build and test commands added to [CLAUDE.md](CLAUDE.md)
 
 ## M1: Read
 
 Done when: a daily inbox is readable offline from the CLI.
 
+- [ ] **Decide:** how grouped commands are named. DESIGN §5 shows `finchpost message move` while §9 shows `finchpost move`. M0 supports one-word names only.
 - [ ] SQLite store and content-addressed blob store; every table that needs it carries an account id from the start, although multiple accounts only arrive in M5
 - [ ] Credentials in the OS keychain
 - [ ] IMAP sync for one account, including CONDSTORE/QRESYNC and UID validity changes
@@ -37,7 +38,7 @@ Done when: an agent can triage the inbox safely through MCP.
 
 - [ ] **Decide:** how CLI callers get a permission tier. An agent with shell access can run `finchpost approve` or `finchpost reply --send` as the user, so the MCP limits alone do not contain it.
 - [ ] **Decide:** which milestones get the features that DESIGN describes but no milestone lists: pinning, follow-up dates on flags, the rule-driven "important first" view (§3), and auto-approve allowlists for sends (§8).
-- [ ] Human-only approval. Generating every action into every face would also create an MCP `approve` tool, and an agent could then approve its own sends. The registry needs a way to exclude such actions.
+- [ ] Human-only approval. Since M0 the registry can keep an action out of MCP (`human_only`, `mcp_actions()`), so that an agent gets no `approve` tool to approve its own sends with. Still open: the approve action itself, and enforcement against callers that reach the daemon or CLI directly (see the first **Decide** item).
 - [ ] Permission tiers and token scoping (§8)
 - [ ] Approval queue and `finchpost approve`
 - [ ] Audit log, `finchpost log`, and undo for reversible actions
