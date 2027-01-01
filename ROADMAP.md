@@ -22,7 +22,7 @@ Done when: `finchpost ping` round-trips through `finchpostd` on Linux, macOS and
 
 Done when: a daily inbox is readable offline from the CLI.
 
-- [ ] **Decide:** how grouped commands are named. DESIGN §5 shows `finchpost message move` while §9 shows `finchpost move`. M0 supports one-word names only.
+- [x] **Decide:** how grouped commands are named: mail verbs are one word (`ls`, `read`, `thread`, `move`, `search`, `flag`, `tag`, `compose`, `reply`, `approve`, `sync`, `status`, `ping`), management commands are grouped (`account add`, `rule add`, `rule test`, `autostart enable`; action `account_add`) (§5)
 - [ ] SQLite store and content-addressed blob store; every table that needs it carries an account id from the start, although multiple accounts only arrive in M5
 - [ ] Credentials in the OS keychain
 - [ ] IMAP sync for one account, including CONDSTORE/QRESYNC and UID validity changes

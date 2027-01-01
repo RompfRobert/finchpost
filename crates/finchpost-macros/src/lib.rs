@@ -2,12 +2,11 @@
 
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
-use syn::{Data, DeriveInput, Expr, ExprLit, Fields, Lit, LitStr, Meta, Type};
+use syn::ext::IdentExt;
+use syn::{Data, DeriveInput, Expr, ExprLit, Fields, FieldsNamed, Ident, Lit, LitStr, Meta, Type};
 
 /// DESIGN §8.
 const TIERS: [&str; 5] = ["read", "organize", "draft", "send", "admin"];
-/// `hello` is the transport's first message, `help` is clap's own subcommand.
-const RESERVED: [&str; 2] = ["hello", "help"];
 
 #[proc_macro_derive(Action, attributes(action))]
 pub fn derive_action(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
@@ -26,12 +25,7 @@ fn expand(input: TokenStream) -> syn::Result<TokenStream> {
     let Fields::Named(fields) = &data.fields else {
         return fail("an action needs named fields, write `struct X {}`");
     };
-    // Only the struct's attributes are read, so a `human_only` on a field would be lost.
-    let mut on_fields = fields.named.iter().flat_map(|field| &field.attrs);
-    if let Some(attr) = on_fields.find(|a| a.path().is_ident("action")) {
-        let message = "`#[action(...)]` belongs on the struct, not on a field";
-        return Err(syn::Error::new_spanned(attr, message));
-    }
+    let secret = secret_field(fields)?;
     if !input.generics.params.is_empty() || input.generics.where_clause.is_some() {
         return fail("an action cannot be generic");
     }
@@ -81,6 +75,24 @@ fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         return fail("an action needs a doc comment, it is its help text");
     };
 
+    let secret_name = match secret {
+        Some(field) => {
+            let field = field.unraw().to_string();
+            quote!(::core::option::Option::Some(#field))
+        }
+        None => quote!(::core::option::Option::None),
+    };
+    // Also holds the field to `Secret`, whose `Debug` shows nothing.
+    let secret_mut = secret.map(|field| {
+        quote! {
+            fn secret_mut(
+                &mut self,
+            ) -> ::core::option::Option<&mut ::finchpost_proto::Secret> {
+                ::core::option::Option::Some(&mut self.#field)
+            }
+        }
+    });
+
     Ok(quote! {
         impl ::finchpost_proto::Action for #ident {
             const META: ::finchpost_proto::ActionMeta = ::finchpost_proto::ActionMeta {
@@ -88,22 +100,57 @@ fn expand(input: TokenStream) -> syn::Result<TokenStream> {
                 about: #about,
                 tier: ::finchpost_proto::Tier::#tier,
                 human_only: #human_only,
+                secret: #secret_name,
             };
             type Output = #output;
+            #secret_mut
         }
     })
 }
 
-/// M0 knows one-word names only.
+/// The field marked `#[action(secret)]`, the only thing `action` may say on a field.
+fn secret_field(fields: &FieldsNamed) -> syn::Result<Option<&Ident>> {
+    let mut secret = None;
+    for field in &fields.named {
+        for attr in field.attrs.iter().filter(|a| a.path().is_ident("action")) {
+            let fail = |message: &str| Err(syn::Error::new_spanned(attr, message));
+            // Anything else, such as `human_only`, would be silently lost.
+            if !attr.parse_args::<Ident>().is_ok_and(|key| key == "secret") {
+                return fail("`#[action(...)]` belongs on the struct, not on a field");
+            }
+            if secret.is_some() {
+                return fail("an action can have only one secret field");
+            }
+            let skipped = field.attrs.iter().any(|a| {
+                a.path().is_ident("arg") && a.parse_args::<Ident>().is_ok_and(|key| key == "skip")
+            });
+            if !skipped {
+                return fail(
+                    "a secret field needs `#[arg(skip)]`, so it is never read from the command line",
+                );
+            }
+            secret = field.ident.as_ref();
+        }
+    }
+    Ok(secret)
+}
+
+/// `word`, or `group_verb` for `finchpost group verb`.
 fn check_name(name: LitStr) -> syn::Result<LitStr> {
     let value = name.value();
-    let one_word = value.starts_with(|c: char| c.is_ascii_lowercase())
-        && value
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-    let message = if !one_word {
-        format!("invalid action name `{value}`, expected one lowercase word: [a-z][a-z0-9]*")
-    } else if RESERVED.contains(&value.as_str()) {
+    let word = |word: &str| {
+        word.starts_with(|c: char| c.is_ascii_lowercase())
+            && word
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    };
+    let message = if value.split('_').count() > 2 || !value.split('_').all(word) {
+        format!(
+            "invalid action name `{value}`, expected `word` or `group_verb`, \
+             each word [a-z][a-z0-9]*"
+        )
+    // `hello` is the transport's first message, `help` is clap's own subcommand at every level.
+    } else if value == "hello" || value.split('_').any(|word| word == "help") {
         format!("`{value}` is reserved")
     } else {
         return Ok(name);
@@ -241,14 +288,93 @@ mod tests {
 
     #[test]
     fn invalid_names() {
-        for name in ["", "Ping", "1ping", "message.move", "a-b", "a_b", "a b"] {
+        let bad = [
+            "",
+            "Ping",
+            "1ping",
+            "message.move",
+            "a-b",
+            "a b",
+            "a_",
+            "_a",
+            "a__b",
+            "a_b_c",
+            "a_1b",
+        ];
+        for name in bad {
             let error = attr_error(quote!(name = #name, tier = "read", output = P));
             assert!(error.starts_with("invalid action name"), "{name}: {error}");
         }
-        for name in ["hello", "help"] {
+        for name in ["hello", "help", "help_add", "account_help"] {
             let error = attr_error(quote!(name = #name, tier = "read", output = P));
             assert_eq!(error, format!("`{name}` is reserved"));
         }
+    }
+
+    #[test]
+    fn grouped_names() {
+        for name in ["account_add", "a1_b2", "hello_world"] {
+            let output = expand(quote! {
+                /// Ping.
+                #[action(name = #name, tier = "read", output = P)]
+                struct Ping {}
+            });
+            assert!(output.is_ok(), "{name}");
+        }
+    }
+
+    /// The error for a struct with these fields.
+    fn field_error(fields: TokenStream) -> String {
+        error(quote! {
+            /// Ping.
+            #[action(name = "a", tier = "read", output = P)]
+            struct Ping { #fields }
+        })
+    }
+
+    #[test]
+    fn a_secret_field_is_listed() {
+        let output = expand(quote! {
+            /// Ping.
+            #[action(name = "a", tier = "read", output = P)]
+            struct Ping {
+                id: u32,
+                #[action(secret)]
+                #[arg(skip)]
+                r#type: Secret,
+            }
+        })
+        .unwrap()
+        .to_string();
+        assert!(
+            output.contains("secret : :: core :: option :: Option :: Some (\"type\")"),
+            "{output}"
+        );
+        assert!(output.contains("fn secret_mut"), "{output}");
+    }
+
+    /// clap derives the arguments on its own, so only `arg(skip)` keeps it off the command line.
+    #[test]
+    fn a_secret_field_is_never_an_argument() {
+        let msg = "a secret field needs `#[arg(skip)]`, so it is never read from the command line";
+        assert_eq!(field_error(quote!(#[action(secret)] p: Secret)), msg);
+        assert_eq!(
+            field_error(quote!(#[action(secret)] #[arg(long)] p: Secret)),
+            msg
+        );
+    }
+
+    #[test]
+    fn only_one_secret_field() {
+        let two = quote!(
+            #[action(secret)]
+            #[arg(skip)]
+            a: Secret,
+            #[action(secret)]
+            #[arg(skip)]
+            b: Secret
+        );
+        assert_eq!(field_error(two), "an action can have only one secret field");
     }
 
     #[test]
@@ -308,6 +434,16 @@ mod tests {
             error(field),
             "`#[action(...)]` belongs on the struct, not on a field"
         );
+        for attr in [
+            quote!(#[action(secret, human_only)]),
+            quote!(#[action]),
+            quote!(#[action(secret = true)]),
+        ] {
+            assert_eq!(
+                field_error(quote!(#attr #[arg(skip)] p: Secret)),
+                "`#[action(...)]` belongs on the struct, not on a field"
+            );
+        }
     }
 
     /// `struct Ping;` is sent as `null`, which the daemon reads as `{}` and cannot decode.
