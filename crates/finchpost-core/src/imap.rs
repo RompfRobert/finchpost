@@ -24,7 +24,7 @@ use io_imap::rfc3501::examine::ImapMailboxExamineOptions;
 use io_imap::rfc3501::fetch::ImapMessageFetchError;
 use io_imap::rfc3501::login::ImapLoginOptions;
 use io_imap::sasl::auth_plain::ImapAuthPlainOptions;
-use io_imap::send::{ImapFetchPartial, ImapSend, ImapSendOutput};
+use io_imap::send::{ImapFetchPartial, ImapSend, ImapSendError, ImapSendOutput, ImapStatusError};
 use io_imap::session::{
     ImapSessionOpen, ImapSessionOpenData, ImapSessionOpenOptions, ImapSessionOpenYield,
     ImapSessionTransport,
@@ -196,6 +196,8 @@ pub struct Changes {
     pub messages: Vec<(u32, Vec<String>)>,
     /// UIDs that are gone, lowest first within each range.
     pub vanished: Vec<RangeInclusive<u32>>,
+    /// A UID was named and no flags for it, so `messages` may lack a change to it.
+    pub unflagged: bool,
 }
 
 #[derive(Debug)]
@@ -215,6 +217,8 @@ pub struct Connection {
     pub capabilities: Capabilities,
     unselect: bool,
     selected: bool,
+    /// See [`Connection::no_such_folder`].
+    missing: bool,
 }
 
 impl Connection {
@@ -268,6 +272,7 @@ impl Connection {
             },
             unselect,
             selected: false,
+            missing: false,
         })
     }
 
@@ -322,12 +327,22 @@ impl Connection {
                 seq_match_data: None,
             }],
         };
+        self.missing = false;
         // Otherwise late updates of the previous folder could be read as this one's.
         if std::mem::take(&mut self.selected) && self.unselect {
-            self.wire.unselect().await?;
+            // Refused, nothing is selected. That must not read as a refusal to open `folder`.
+            if let Err(err) = self.wire.unselect().await
+                && err.status().is_none()
+            {
+                return Err(err.into());
+            }
         }
         let opts = ImapMailboxExamineOptions { parameters };
-        let out = self.wire.examine(mailbox, opts).await?;
+        let out = self
+            .wire
+            .examine(mailbox, opts)
+            .await
+            .inspect_err(|err| self.missing = err.status().is_some_and(says_missing))?;
         readable(&out.skipped, &out.partial)?;
         self.selected = true;
         let data = out.data;
@@ -345,16 +360,15 @@ impl Connection {
                 .filter(|modseq| *modseq > 0 && !data.no_mod_seq),
         };
         let changed = data.changed.into_iter();
+        let found = messages(changed.map(|fetch| fetch.items.into_inner()), &out.partial);
         let changes = Changes {
+            unflagged: found.values().any(Option::is_none),
             vanished: data
                 .vanished_earlier
                 .iter()
                 .map(|range| ordered(range.start().get(), range.end().get()))
                 .collect(),
-            messages: known(messages(
-                changed.map(|fetch| fetch.items.into_inner()),
-                &out.partial,
-            )),
+            messages: known(found),
         };
         Ok(Selected {
             uid_validity: uid_validity.get(),
@@ -362,6 +376,12 @@ impl Connection {
             modseq,
             changes,
         })
+    }
+
+    /// Whether the last [`examine`](Self::examine) was refused in a way that says there is no
+    /// such folder.
+    pub fn no_such_folder(&self) -> bool {
+        self.missing
     }
 
     /// `UID FETCH 1:* (FLAGS)`, optionally only what changed since a mod-sequence. `vanished`
@@ -382,12 +402,14 @@ impl Connection {
         let (found, vanished) = self.listing(names, modifiers).await?;
         // Every message of a full listing has flags; among changes, one without is an update of
         // something else.
-        if changed_since.is_none() && found.values().any(Option::is_none) {
+        let unflagged = found.values().any(Option::is_none);
+        if changed_since.is_none() && unflagged {
             return Err(failed("the server listed a message without its flags"));
         }
         Ok(Changes {
             messages: known(found),
             vanished,
+            unflagged,
         })
     }
 
@@ -479,6 +501,12 @@ impl Connection {
         Ok(raw_body(&out.partial, uid))
     }
 
+    /// Whether the last command failed because of what the server sent, too much or nothing that
+    /// can be read, and not because of the connection. Asking again would end the same way.
+    pub fn rejected_reply(&self) -> bool {
+        self.wire.rejected
+    }
+
     pub async fn logout(mut self) -> Result<(), Error> {
         Ok(self.wire.logout().await?)
     }
@@ -518,7 +546,17 @@ impl Connection {
             uid: true,
         });
         send.budget.responses = MAX_RESPONSES;
-        let out = self.wire.run(Command(send)).await?;
+        let out = self.wire.run(Command(send)).await.inspect_err(|err| {
+            self.wire.rejected |= matches!(
+                err,
+                ImapClientError::MessageFetch(ImapMessageFetchError::Send(
+                    ImapSendError::MessageTooLong(_)
+                        | ImapSendError::ResponseTooLong(_)
+                        | ImapSendError::DecodingFailure(_)
+                        | ImapSendError::MessageIsPoisoned(_)
+                ))
+            );
+        })?;
         match (&out.bye, &out.tagged) {
             (None, Some(tagged)) if tagged.body.kind == StatusKind::Ok => Ok(out),
             (None, Some(tagged)) => Err(refused(format!(
@@ -532,6 +570,14 @@ impl Connection {
             }
         }
     }
+}
+
+/// A `NO` with no code or `NONEXISTENT`. Others, such as `UNAVAILABLE`, leave the folder there.
+fn says_missing(status: &ImapStatusError) -> bool {
+    status.kind == StatusKind::No
+        && status
+            .code_bytes()
+            .is_none_or(|code| code.eq_ignore_ascii_case(b"NONEXISTENT"))
 }
 
 /// Fails if the parser gave up on a line that may have named a message or a folder: leaving it
@@ -701,6 +747,8 @@ struct Wire {
     /// Set while a command runs, and left set if it does not finish: the next one would read
     /// the rest of its reply.
     broken: bool,
+    /// See [`Connection::rejected_reply`].
+    rejected: bool,
 }
 
 /// What one command, or the opening of a session, has received so far.
@@ -754,6 +802,7 @@ impl Wire {
         let n = timed(timeout, "reading from the server", socket.read(buf)).await?;
         progress.received += n;
         if progress.received > self.limit {
+            self.rejected = true;
             return Err(transport("the server sent too much"));
         }
         // The timeout above restarts on every byte, so a trickle needs a limit of its own.
@@ -792,6 +841,7 @@ impl ImapClientAsync for Wire {
             if std::mem::replace(&mut self.broken, true) {
                 return Err(transport("the connection is unusable after an error"));
             }
+            self.rejected = false;
             let mut buf = [0; 16 * 1024];
             let mut arg: Option<&[u8]> = None;
             let mut progress = Progress::new();
@@ -856,6 +906,7 @@ async fn open(
         timeout,
         limit: MAX_LOGIN_REPLY,
         broken: false,
+        rejected: false,
     };
     let connector = TlsConnector::from(tls);
     let mut buf = [0; 16 * 1024];

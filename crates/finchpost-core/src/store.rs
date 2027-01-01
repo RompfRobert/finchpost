@@ -4,13 +4,14 @@
 //! UIDVALIDITY, UID). A folder has a current generation, which is what gets listed, and after a
 //! UIDVALIDITY change a pending one, until [`Store::switch_generation`] replaces the current one.
 //!
-//! Everything here blocks: async callers wrap it in `spawn_blocking` and a mutex. No credentials
-//! are ever stored here.
+//! Everything here blocks: async callers go through [`with_store`]. No credentials are ever stored
+//! here.
 
 use std::fs;
 use std::io::Write;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use finchpost_proto::transport::prepare_data_dir;
@@ -166,6 +167,19 @@ CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 
 /// The columns [`message_from`] reads.
 const MESSAGE: &str = "m.sha256, m.subject, m.sender, m.recipients, m.cc, m.date, m.thread";
+
+/// The one store, as the async code shares it.
+pub type SharedStore = Arc<tokio::sync::Mutex<Store>>;
+
+/// Runs `work` on a blocking thread with the store locked. Dropping the future does not stop work
+/// that has begun, and the lock is held until it ends, so the next caller sees all of it.
+pub async fn with_store<T: Send + 'static>(
+    store: &SharedStore,
+    work: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let mut store = Arc::clone(store).lock_owned().await;
+    tokio::task::spawn_blocking(move || work(&mut store)).await?
+}
 
 pub struct Store {
     db: Connection,
@@ -419,6 +433,17 @@ impl Store {
              ORDER BY uid DESC",
         )?;
         let rows = query.query_map(params![folder, uidvalidity], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The UIDs that [`mark_error`](Self::mark_error) gave up on with this error, newest first.
+    pub fn failed_with(&self, folder: i64, uidvalidity: u32, error: &str) -> Result<Vec<u32>> {
+        let mut query = self.db.prepare(
+            "SELECT uid FROM placements
+             WHERE folder = ?1 AND uidvalidity = ?2 AND message IS NULL AND error = ?3
+             ORDER BY uid DESC",
+        )?;
+        let rows = query.query_map(params![folder, uidvalidity, error], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
