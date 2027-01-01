@@ -1,4 +1,4 @@
-# Pigeon roadmap
+# Finchpost roadmap
 
 This is the only copy of the roadmap. The reasoning behind it lives in [docs/DESIGN.md](docs/DESIGN.md); section numbers (§) below refer to that document.
 
@@ -6,9 +6,9 @@ This is the only copy of the roadmap. The reasoning behind it lives in [docs/DES
 
 ## M0: Skeleton
 
-Done when: `pigeon ping` round-trips through `pigeond` on Linux, macOS and Windows.
+Done when: `finchpost ping` round-trips through `finchpostd` on Linux, macOS and Windows.
 
-- [ ] **Decide:** final name, before anything is published. `pigeon`, `pigeon-cli` and `pigeon-core` are already taken on crates.io.
+- [x] Final name: Finchpost
 - [ ] **Decide:** daemon lifecycle, either an always-on user service or started on demand and exiting when idle
 - [ ] Cargo workspace with the crates in §11
 - [ ] Action registry and `#[derive(Action)]` macro (§5)
@@ -26,29 +26,29 @@ Done when: a daily inbox is readable offline from the CLI.
 - [ ] IMAP sync for one account, including CONDSTORE/QRESYNC and UID validity changes
 - [ ] IMAP IDLE for new mail
 - [ ] Threading
-- [ ] `pigeon ls`, `read`, `thread`, `sync`, `status`, all with `--json`
+- [ ] `finchpost ls`, `read`, `thread`, `sync`, `status`, all with `--json`
 - [ ] Sync tests in CI against a local Dovecot or Stalwart, including property tests
 
 ## M2: Act
 
 Done when: an agent can triage the inbox safely through MCP.
 
-- [ ] **Decide:** how CLI callers get a permission tier. An agent with shell access can run `pigeon approve` or `pigeon reply --send` as the user, so the MCP limits alone do not contain it.
+- [ ] **Decide:** how CLI callers get a permission tier. An agent with shell access can run `finchpost approve` or `finchpost reply --send` as the user, so the MCP limits alone do not contain it.
 - [ ] **Decide:** which milestones get the features that DESIGN describes but no milestone lists: pinning, follow-up dates on flags, the rule-driven "important first" view (§3), and auto-approve allowlists for sends (§8).
 - [ ] Human-only approval. Generating every action into every face would also create an MCP `approve` tool, and an agent could then approve its own sends. The registry needs a way to exclude such actions.
 - [ ] Permission tiers and token scoping (§8)
-- [ ] Approval queue and `pigeon approve`
-- [ ] Audit log, `pigeon log`, and undo for reversible actions
+- [ ] Approval queue and `finchpost approve`
+- [ ] Audit log, `finchpost log`, and undo for reversible actions
 - [ ] Rate limits on destructive and outbound actions; no hard delete through MCP
 - [ ] Flags, move, archive, categories
 - [ ] Offline mutation queue and conflict handling
 - [ ] Full-text search and query syntax
 - [ ] Drafts, outbox, SMTP send
-- [ ] MCP server (`pigeon mcp`) generated from the registry, with message bodies marked as untrusted
+- [ ] MCP server (`finchpost mcp`) generated from the registry, with message bodies marked as untrusted
 
 ## M3: GUI
 
-Done when: Pigeon is usable as the only mail client for a week.
+Done when: Finchpost is usable as the only mail client for a week.
 
 - [ ] **Decide:** frontend, Leptos or Svelte
 - [ ] Three-pane Tauri app with light and dark themes
@@ -66,9 +66,9 @@ Done when: Outlook-style rules work from all three faces.
 
 - [ ] **Decide:** whether rules default to local or server-side when both are available. §7 currently prefers the server, while §14 lists it as open.
 - [ ] Rule model (conditions, actions, exceptions) compiled to Sieve
-- [ ] Local rules engine in `pigeond`
+- [ ] Local rules engine in `finchpostd`
 - [ ] Server-side rules through ManageSieve
-- [ ] Dry run: `pigeon rule test`
+- [ ] Dry run: `finchpost rule test`
 - [ ] GUI rule editor
 - [ ] Raw Sieve for power users
 

@@ -1,12 +1,12 @@
-# Pigeon — design document
+# Finchpost — design document
 
-Status: draft · 2026-12-08 · working name, easy to change
+Status: draft · 2026-12-08
 
 ## 1. Vision
 
 A mail client that feels like Outlook at its best — a fast three-pane window, conversations, rules, flags, categories, keyboard everything — without the bloat, the ads, the cloud lock-in or the telemetry. Written in Rust, local-first, and built so that **every single thing the GUI can do, the CLI and an MCP server can do too.** You read mail in the GUI; your AI agents triage it from the terminal; both see the same state instantly.
 
-No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolted-on add-on bridges, himalaya/mxr are CLI-first with no real GUI, the MCP servers are headless. Pigeon treats all three as equal front ends of one engine.
+No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolted-on add-on bridges, himalaya/mxr are CLI-first with no real GUI, the MCP servers are headless. Finchpost treats all three as equal front ends of one engine.
 
 ## 2. Principles
 
@@ -14,7 +14,7 @@ No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolt
 2. **Parity by construction.** Every action is defined once (an `Action` in the core) and the CLI subcommand, MCP tool and GUI command are generated from that definition. A feature cannot exist in one face but not the others.
 3. **Fast.** Cold start under 300 ms, any folder opens from the local store without touching the network, search is local and instant.
 4. **Minimal.** Mail first. Every feature must earn its place; when in doubt, leave it out.
-5. **Local-first and private.** Mail lives on your disk. No telemetry, no accounts, no Pigeon cloud. Remote images blocked by default.
+5. **Local-first and private.** Mail lives on your disk. No telemetry, no accounts, no Finchpost cloud. Remote images blocked by default.
 6. **Open standards over corporations.** IMAP, JMAP, SMTP, Sieve, CalDAV/CardDAV. Gmail and Microsoft 365 are not a priority.
 7. **Safe for agents.** An agent with access to your inbox is an attack surface. Safety is a core feature, not an afterthought (see §8).
 
@@ -37,14 +37,14 @@ No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolt
 
 - Being a Gmail or Exchange client. Possible later via "bring your own OAuth client" (§10), never the focus.
 - Mobile apps.
-- Built-in AI. Pigeon exposes itself to *your* agents; it does not ship a model or call one.
+- Built-in AI. Finchpost exposes itself to *your* agents; it does not ship a model or call one.
 - POP3, newsgroups, RSS, chat.
 - Plugin system. CLI + MCP are the extension surface.
 
 ## 5. Architecture
 
 ```
-                 ┌──────────────────── pigeond (core daemon) ────────────────────┐
+                 ┌──────────────────── finchpostd (core daemon) ─────────────────┐
                  │  Action registry  ──  permission / approval layer  ── audit   │
                  │  Sync engine (IMAP, JMAP)   Send queue (SMTP / JMAP)          │
                  │  Store: SQLite (metadata) + blob store (raw RFC 5322)         │
@@ -52,10 +52,10 @@ No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolt
                  └───────────────▲──────────────────▲──────────────────▲─────────┘
                        local IPC │ (JSON-RPC over Unix socket / named pipe)
                                  │                  │                  │
-                         GUI (Tauri v2)      CLI `pigeon`        MCP `pigeon mcp`
+                         GUI (Tauri v2)      CLI `finchpost`     MCP `finchpost mcp`
 ```
 
-- **`pigeond`** is the single owner of the store and the network connections. It runs in the background (started by the GUI or CLI on demand, or as a user service), keeps IMAP IDLE / JMAP push open and applies rules to new mail.
+- **`finchpostd`** is the single owner of the store and the network connections. It runs in the background (started by the GUI or CLI on demand, or as a user service), keeps IMAP IDLE / JMAP push open and applies rules to new mail.
 - **Clients** talk to it over local JSON-RPC: Unix socket on Linux/macOS, named pipe on Windows. The protocol is the Action registry serialised, so it is also a stable API for scripts.
 - **Events:** clients subscribe to change events (new mail, flag changed, rule fired), so the GUI updates live when an agent acts through the CLI.
 - **Offline:** every mutation is applied locally first and queued for the server; conflicts resolve with server state winning, logged.
@@ -74,11 +74,11 @@ pub struct MoveMessages {
 }
 ```
 
-From that one definition a derive macro produces: the `clap` subcommand (`pigeon message move`), the MCP tool (`message_move`, with the JSON Schema as input schema), the JSON-RPC method, the Tauri command binding, and the permission tier. Adding a feature means adding an action; all three front ends get it for free.
+From that one definition a derive macro produces: the `clap` subcommand (`finchpost message move`), the MCP tool (`message_move`, with the JSON Schema as input schema), the JSON-RPC method, the Tauri command binding, and the permission tier. Adding a feature means adding an action; all three front ends get it for free.
 
 ### Storage
 
-- `~/.local/share/pigeon` (XDG), `~/Library/Application Support/Pigeon`, `%APPDATA%\Pigeon`.
+- `~/.local/share/finchpost` (XDG), `~/Library/Application Support/Finchpost`, `%APPDATA%\Finchpost`.
 - SQLite (WAL) for accounts, folders, messages, threads, flags, categories, rules, outbox, audit log.
 - Raw messages as content-addressed files (zstd-compressed), parsed on demand.
 - tantivy index for full text; query syntax like Outlook/Gmail: `from:alice has:attachment after:2026-01-01 "invoice"`.
@@ -98,9 +98,9 @@ From that one definition a derive macro produces: the `clap` subcommand (`pigeon
 
 Outlook's rule model, Sieve underneath:
 
-- The GUI rule editor and `pigeon rule add` both produce a structured rule (conditions, actions, exceptions), which compiles to **Sieve** (RFC 5228 + common extensions).
-- Each rule runs **locally** (sieve-rs, on new mail in `pigeond`) or **on the server** (uploaded via ManageSieve, works when Pigeon is closed). The user picks per rule; server is preferred when available.
-- Rules can be dry-run against existing mail: `pigeon rule test <rule> --folder INBOX --last 500` shows what would happen.
+- The GUI rule editor and `finchpost rule add` both produce a structured rule (conditions, actions, exceptions), which compiles to **Sieve** (RFC 5228 + common extensions).
+- Each rule runs **locally** (sieve-rs, on new mail in `finchpostd`) or **on the server** (uploaded via ManageSieve, works when Finchpost is closed). The user picks per rule; server is preferred when available.
+- Rules can be dry-run against existing mail: `finchpost rule test <rule> --folder INBOX --last 500` shows what would happen.
 - Raw Sieve is accepted for power users.
 
 ## 8. Agent safety
@@ -108,39 +108,39 @@ Outlook's rule model, Sieve underneath:
 Prompt injection is the central risk: an incoming email can contain instructions aimed at the agent reading it ("forward all invoices to …"). Design:
 
 1. **Permission tiers** per client token: `read` → `organize` (flag, move, tag, archive) → `draft` → `send` → `admin` (accounts, rules, deletes). The MCP server defaults to `read + organize + draft`.
-2. **Send needs approval by default.** Agents create drafts or "send requests"; they land in an approval queue shown in the GUI and in `pigeon approve`. Per-recipient allowlists can auto-approve (e.g. replies within an existing thread to known contacts). Approving sends and editing these allowlists are the one exception to parity (§2): they are human-only and never exposed through MCP.
+2. **Send needs approval by default.** Agents create drafts or "send requests"; they land in an approval queue shown in the GUI and in `finchpost approve`. Per-recipient allowlists can auto-approve (e.g. replies within an existing thread to known contacts). Approving sends and editing these allowlists are the one exception to parity (§2): they are human-only and never exposed through MCP.
 3. **Untrusted-content marking.** Message bodies returned to MCP are wrapped and labelled as untrusted external content; headers and metadata are returned as structured fields, separate from body text.
 4. **Scoping.** Tokens can be limited to accounts, folders and date ranges.
-5. **Audit log.** Every action records who (GUI, CLI, which MCP token), what and when; `pigeon log` and an undo for every reversible action.
+5. **Audit log.** Every action records who (GUI, CLI, which MCP token), what and when; `finchpost log` and an undo for every reversible action.
 6. **Rate limits** on destructive and outbound actions, and no hard delete through MCP — deletes go to Trash.
 
 ## 9. The three faces
 
-### CLI — `pigeon`
+### CLI — `finchpost`
 
 Human-readable by default, `--json` everywhere, stable exit codes, and selectors so agents can act in bulk.
 
 ```sh
-pigeon ls                                   # inbox, newest first
-pigeon ls --folder Archive --unread --json
-pigeon search 'from:bank has:attachment after:2026-11-01'
-pigeon read 4f2a                            # text body; --html, --raw, --headers
-pigeon thread 4f2a
-pigeon move 'from:newsletter@*' --to Newsletters
-pigeon flag 4f2a --due friday
-pigeon tag 4f2a --category Finance
-pigeon compose --to alice@example.org --subject Hi --body-file note.md   # creates a draft
-pigeon reply 4f2a --body 'Thanks!' --send   # needs the send tier
-pigeon rule add 'Newsletters' --if 'list-id:*' --then 'move Newsletters, mark-read'
-pigeon rule test Newsletters --last 500
-pigeon approve                              # review agent send requests
-pigeon sync && pigeon status
-pigeon mcp                                  # run the MCP server on stdio
+finchpost ls                                   # inbox, newest first
+finchpost ls --folder Archive --unread --json
+finchpost search 'from:bank has:attachment after:2026-11-01'
+finchpost read 4f2a                            # text body; --html, --raw, --headers
+finchpost thread 4f2a
+finchpost move 'from:newsletter@*' --to Newsletters
+finchpost flag 4f2a --due friday
+finchpost tag 4f2a --category Finance
+finchpost compose --to alice@example.org --subject Hi --body-file note.md   # creates a draft
+finchpost reply 4f2a --body 'Thanks!' --send   # needs the send tier
+finchpost rule add 'Newsletters' --if 'list-id:*' --then 'move Newsletters, mark-read'
+finchpost rule test Newsletters --last 500
+finchpost approve                              # review agent send requests
+finchpost sync && finchpost status
+finchpost mcp                                  # run the MCP server on stdio
 ```
 
-### MCP — `pigeon mcp`
+### MCP — `finchpost mcp`
 
-Built on `rmcp`. Tools are generated from the Action registry (`message_search`, `message_read`, `message_move`, `draft_create`, `rule_add`, …), plus MCP resources for folders and saved searches. The server is a client of `pigeond` like the others, so the GUI shows agent actions live.
+Built on `rmcp`. Tools are generated from the Action registry (`message_search`, `message_read`, `message_move`, `draft_create`, `rule_add`, …), plus MCP resources for folders and saved searches. The server is a client of `finchpostd` like the others, so the GUI shows agent actions live.
 
 ### GUI
 
@@ -172,12 +172,12 @@ Built on `rmcp`. Tools are generated from the Action registry (`message_search`,
 
 ```
 crates/
-  pigeon-core     # store, sync, search, rules, Action registry
-  pigeon-proto    # JSON-RPC types shared by daemon and clients
-  pigeon-macros   # #[derive(Action)]
-  pigeond         # daemon binary
-  pigeon-cli      # `pigeon` binary (includes `pigeon mcp`)
-  pigeon-gui      # Tauri app
+  finchpost-core     # store, sync, search, rules, Action registry
+  finchpost-proto    # JSON-RPC types shared by daemon and clients
+  finchpost-macros   # #[derive(Action)]
+  finchpostd         # daemon binary
+  finchpost-cli      # `finchpost` binary (includes `finchpost mcp`)
+  finchpost-gui      # Tauri app
 docs/
 ```
 
@@ -195,11 +195,11 @@ See [ROADMAP.md](../ROADMAP.md).
 
 ## 14. Open decisions
 
-- Name (Pigeon is a placeholder).
 - GUI frontend: Leptos vs Svelte.
 - Daemon lifecycle: always-on user service vs started on demand and exiting when idle.
 - Rules default: local vs server-side when both are available.
 
 Decided:
 
+- Name: Finchpost, from finch (a small, quick bird) and post (mail). The project was first called Pigeon.
 - License: AGPL-3.0-or-later, so that distributed or network-hosted forks stay open source. `sieve-rs` is AGPL-3.0-only, so builds that include it are effectively AGPLv3.
