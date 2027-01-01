@@ -6,19 +6,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Longest accepted line, without its newline.
+/// Longest request line, without its newline.
 pub const MAX_LINE: usize = 1 << 20;
+/// Longest reply line, without its newline. Only the client reads lines this long.
+pub const MAX_REPLY: usize = 64 << 20;
 
-/// The next line, or `None` on a clean end of stream. A line over [`MAX_LINE`] is `InvalidData`.
-pub async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+/// The next line, or `None` on a clean end of stream. A line over `max` bytes is `InvalidData`.
+pub async fn read_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
-    let limit = MAX_LINE as u64 + 1;
+    let limit = max as u64 + 1;
     reader.take(limit).read_until(b'\n', &mut line).await?;
     if line.pop_if(|byte| *byte == b'\n').is_some() {
         Ok(Some(line))
     } else if line.is_empty() {
         Ok(None)
-    } else if line.len() > MAX_LINE {
+    } else if line.len() > max {
         Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"))
     } else {
         Err(io::ErrorKind::UnexpectedEof.into())
@@ -47,6 +52,8 @@ pub const PARSE_ERROR: i64 = -32700;
 pub const INVALID_REQUEST: i64 = -32600;
 pub const METHOD_NOT_FOUND: i64 = -32601;
 pub const INVALID_PARAMS: i64 = -32602;
+/// The action ran and failed, or its reply is over [`MAX_REPLY`].
+pub const ACTION_FAILED: i64 = -32000;
 /// The `hello` protocol numbers differ. `data` holds the daemon's [`Version`].
 pub const VERSION_MISMATCH: i64 = -32001;
 /// An unused daemon's reply to a `hello` with a newer protocol: it is exiting, so that the client
@@ -171,7 +178,7 @@ mod tests {
 
     fn read(input: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        runtime.block_on(read_line(&mut &*input))
+        runtime.block_on(read_line(&mut &*input, MAX_LINE))
     }
 
     /// Params are on their way to a handler or the daemon, and may hold a password.

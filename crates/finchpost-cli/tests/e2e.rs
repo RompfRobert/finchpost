@@ -729,6 +729,28 @@ fn ping_rejects_replies_for_another_request_or_protocol() {
     }
 }
 
+/// Requests are limited to [`MAX_LINE`], replies are not.
+#[test]
+fn a_reply_longer_than_a_request_may_be_is_read() {
+    let version = "7".repeat(2 * MAX_LINE);
+    let pong = json!({ "jsonrpc": "2.0", "id": 1, "result": { "pid": 42, "version": version } });
+    let out = ping_fake_daemon(vec![vec![reply_hello(PROTOCOL), pong]]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        out.stdout,
+        format!("finchpostd {version} (pid 42)\n").as_bytes()
+    );
+}
+
+#[test]
+fn a_failed_action_exits_1_with_its_message() {
+    let error = json!({ "code": -32000, "message": "no such mail" });
+    let reply = json!({ "jsonrpc": "2.0", "id": 1, "error": error });
+    let out = ping_fake_daemon(vec![vec![reply_hello(PROTOCOL), reply]]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("no such mail"), "{}", stderr(&out));
+}
+
 /// The daemon answers a line it could not read under a null id.
 #[test]
 fn an_error_without_a_request_id_is_shown_but_a_result_is_not() {
