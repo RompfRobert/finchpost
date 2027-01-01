@@ -518,6 +518,20 @@ fn another_spelling_of_the_directory_finds_the_same_daemon() {
 
 #[cfg(unix)]
 #[test]
+fn startup_preserves_a_regular_file_at_the_socket_path() {
+    let (_tmp, dir) = data_dir();
+    transport::prepare_data_dir(&dir).unwrap();
+    let path = dir.join("finchpostd.sock");
+    fs::write(&path, b"keep me").unwrap();
+
+    let (code, err) = wait_exit(&mut spawn_with_idle(&dir, "100"));
+    assert_eq!(fs::read(path).unwrap(), b"keep me");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("finchpostd.sock"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_data_directory_open_to_others_is_refused() {
     let (_tmp, dir) = data_dir();
     fs::create_dir(&dir).unwrap();
@@ -698,6 +712,19 @@ fn after_retiring_the_client_connects_again() {
     ]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(out.stdout, b"finchpostd 7.7.7 (pid 42)\n");
+}
+
+#[test]
+fn ping_rejects_replies_for_another_request_or_protocol() {
+    let pong = json!({ "pid": 42, "version": "7.7.7" });
+    for reply in [
+        json!({ "jsonrpc": "2.0", "id": 0, "result": pong }),
+        json!({ "jsonrpc": "1.0", "id": 1, "result": pong }),
+    ] {
+        let out = ping_fake_daemon(vec![vec![reply_hello(PROTOCOL), reply]]);
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        assert!(out.stdout.is_empty());
+    }
 }
 
 #[test]

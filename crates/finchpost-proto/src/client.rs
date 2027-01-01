@@ -75,6 +75,20 @@ pub struct Client {
     next_id: u64,
 }
 
+/// Keep startup checks nonblocking and reap the child even if the connection future is cancelled.
+#[derive(Default)]
+struct Startup {
+    child: Option<Child>,
+}
+
+impl Drop for Startup {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            std::thread::spawn(move || child.wait());
+        }
+    }
+}
+
 impl Client {
     /// Connects to the daemon serving `dir` and exchanges `hello`.
     pub async fn connect(dir: &Path) -> Result<Client, Error> {
@@ -127,23 +141,17 @@ impl Client {
 
     /// Only `hello` is ever sent here, so trying again is safe.
     async fn keep_trying(dir: &Path, daemon: &Path) -> Result<Client, Error> {
-        let mut child: Option<Child> = None;
+        let mut startup = Startup::default();
         let mut retired = false;
         loop {
             // A failed attempt has closed its connection by the next round.
             match Client::connect(dir).await {
-                Ok(client) => {
-                    // ponytail: one thread reaps the child, so that a long-lived client gets no
-                    // zombie. Losers of a start race that `try_wait` saw are reaped already.
-                    if let Some(mut child) = child {
-                        std::thread::spawn(move || child.wait());
-                    }
-                    return Ok(client);
-                }
+                Ok(client) => return Ok(client),
                 Err(Error::Unavailable(_)) => {
-                    if let Some(running) = &mut child
+                    if let Some(running) = &mut startup.child
                         && let Some(status) = running.try_wait().map_err(Error::Io)?
                     {
+                        startup.child = None;
                         // 0 is an idle exit or a retirement before we got through.
                         let expected = [Some(0), Some(EXIT_ALREADY_RUNNING.into())];
                         if !expected.contains(&status.code()) {
@@ -152,10 +160,10 @@ impl Client {
                                 daemon.display()
                             ))));
                         }
-                        child = None;
                     }
-                    if child.is_none() {
-                        child = Some(spawn::spawn(daemon, dir).map_err(Error::Unavailable)?);
+                    if startup.child.is_none() {
+                        startup.child =
+                            Some(spawn::spawn(daemon, dir).map_err(Error::Unavailable)?);
                     }
                 }
                 Err(Error::Retiring(old)) if retired => return Err(Error::Outdated(old)),
@@ -182,6 +190,12 @@ impl Client {
             .map_err(Error::Io)?
             .ok_or_else(|| Error::Io(ErrorKind::UnexpectedEof.into()))?;
         let response: Response = serde_json::from_slice(&line).map_err(|e| Error::Io(e.into()))?;
+        if response.jsonrpc != request.jsonrpc || response.id != request.id {
+            return Err(Error::Io(io::Error::new(
+                ErrorKind::InvalidData,
+                "JSON-RPC response version or request ID does not match",
+            )));
+        }
         if let Some(error) = response.error {
             let daemon = (error.code == rpc::VERSION_MISMATCH)
                 .then(|| error.data.clone())
@@ -220,6 +234,53 @@ fn no_daemon(e: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_startup_still_reaps_the_child() {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let daemon = tmp.path().join("daemon");
+        fs::write(&daemon, "#!/bin/sh\necho $$ > pid\nexec sleep 1\n").unwrap();
+        fs::set_permissions(&daemon, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let pid = {
+                let mut attempt = std::pin::pin!(Client::connect_or_start(&dir, &daemon));
+                let path = dir.join("pid");
+                loop {
+                    assert!(timeout(RETRY, &mut attempt).await.is_err());
+                    if let Ok(pid) = fs::read_to_string(&path)
+                        && !pid.is_empty()
+                    {
+                        break pid;
+                    }
+                }
+            };
+            let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+            // Observe the child without reaping it ourselves.
+            let flags = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG;
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Err(e) = waitid(WaitId::Pid(pid), flags) {
+                        assert_eq!(e, Errno::CHILD);
+                        break;
+                    }
+                    sleep(RETRY).await;
+                }
+            })
+            .await
+            .expect("child was never reaped");
+        });
+    }
 
     /// Only these are worth retrying. An access or owner problem never is.
     #[test]
