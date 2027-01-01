@@ -8,7 +8,6 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-chrono.workspace = true
 finchpost-proto.workspace = true
 io-imap.workspace = true
 io-sasl.workspace = true
@@ -22,7 +21,6 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "sync", "macros"] }
 tokio-rustls.workspace = true
-url.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]

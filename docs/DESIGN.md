@@ -1,6 +1,6 @@
 # Finchpost — design document
 
-Status: draft · 2026-12-08
+Status: draft · 2027-01-01
 
 ## 1. Vision
 
@@ -55,11 +55,26 @@ No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolt
                          GUI (Tauri v2)      CLI `finchpost`     MCP `finchpost mcp`
 ```
 
-- **`finchpostd`** is the single owner of the store and the network connections. By default any client starts it on demand, and it exits when idle with no clients connected. An opt-in setting keeps it running from login as a user service. While running, it keeps IMAP IDLE / JMAP push open and applies rules to new mail. While it is stopped, nothing that depends on it happens: no new mail, local rules, snooze or scheduled sends until the next start.
+- **`finchpostd`** is the single owner of the store and the network connections. By default any client starts it on demand, and it exits when idle with no clients connected. An opt-in setting, `finchpost autostart enable`, starts it at login and turns the idle exit off. While running, it keeps IMAP IDLE open (later also JMAP push) and, from M4, applies rules to new mail. While it is stopped, nothing that depends on it happens: no new mail, local rules, snooze or scheduled sends until the next start.
 - **Clients** talk to it over local JSON-RPC: Unix socket on Linux/macOS, named pipe on Windows. The protocol is the Action registry serialised, so it is also a stable API for scripts.
 - **Version mismatch:** a client that is newer than the running daemon replaces it if no other client is connected, and otherwise asks the user to close the others. An older client never replaces a newer daemon; it is told to restart or update.
 - **Events:** clients subscribe to change events (new mail, flag changed, rule fired), so the GUI updates live when an agent acts through the CLI.
 - **Offline:** every mutation is applied locally first and queued for the server; conflicts resolve with server state winning, logged.
+
+### Sync
+
+- **Read-only on the server until M2:** folders are opened with `EXAMINE` and bodies fetched with `BODY.PEEK[]`, so reading mail in Finchpost marks nothing as read.
+- All selectable folders, full mail, INBOX and newest first. QRESYNC, CONDSTORE only, or neither give the same result. After a UIDVALIDITY change the new copy of a folder is built next to the old one and swapped in. A message is identified by account and content hash, so its id survives moves and UID resets.
+- One task per account. It syncs everything, waits in IDLE on INBOX for up to 10 minutes (or polls at that interval without IDLE), and starts over. A change in INBOX syncs INBOX. Network failures back off from 5 s to 5 min.
+- A refused login, or a keychain that gives no password, **parks** the account, also across restarts: only `sync` or `account add` tries again. Repeated wrong passwords get accounts locked, and every keychain read can prompt the user.
+- Waiting is not busy, so an on-demand daemon still exits. An INBOX that changes more than once a minute keeps it running.
+- Messages over 100 MB are skipped and counted in `status`. One bad message never stops a sync.
+- Plaintext connections are allowed to loopback addresses only.
+- Retiring for a newer client does not wait for a sync; every step is safe to cut off.
+
+### Start at login
+
+A LaunchAgent on macOS, a systemd user unit on Linux, a `Run` registry value on Windows. None restarts the daemon, which would fight the replacement by a newer client. It works only with the default data directory, because a login start would not know `FINCHPOST_DIR`. A versioned install (such as a Homebrew Cellar path) needs `autostart enable` again after an update.
 
 ### The Action registry
 
@@ -118,13 +133,13 @@ Prompt injection is the central risk: an incoming email can contain instructions
 
 ### CLI — `finchpost`
 
-Human-readable by default, `--json` everywhere, stable exit codes, and selectors so agents can act in bulk.
+Human-readable by default, `--json` everywhere, stable exit codes, and selectors so agents can act in bulk. Text from mail or a server has control, escape and bidirectional-override characters removed before it reaches the terminal; `--json` keeps the values and writes such characters as `\uXXXX`.
 
 ```sh
 finchpost ls                                   # inbox, newest first
 finchpost ls --folder Archive --unread --json
 finchpost search 'from:bank has:attachment after:2026-11-01'
-finchpost read 4f2a                            # text body; --html, --raw, --headers
+finchpost read 4f2a                            # text body; --html or --headers instead
 finchpost thread 4f2a
 finchpost move 'from:newsletter@*' --to Newsletters
 finchpost flag 4f2a --due friday
@@ -135,6 +150,8 @@ finchpost rule add 'Newsletters' --if 'list-id:*' --then 'move Newsletters, mark
 finchpost rule test Newsletters --last 500
 finchpost approve                              # review agent send requests
 finchpost sync && finchpost status
+finchpost account add alice@example.org --host imap.example.org
+finchpost autostart enable                     # keep syncing from login
 finchpost mcp                                  # run the MCP server on stdio
 ```
 
@@ -154,13 +171,15 @@ Built on `rmcp`. Tools are generated from the Action registry (`search`, `read`,
 
 | Need | Crate |
 |---|---|
-| IMAP | `imap-next` / `imap-codec` (pimalaya), fallback `async-imap` |
+| IMAP | `io-imap` (pimalaya), used only in the core's `imap` module; `async-imap` has no QRESYNC |
+| TLS | `rustls` with `ring` and the OS trust store (`rustls-platform-verifier`) |
+| Blobs | `sha2`, `zstd` |
 | JMAP | own client on `reqwest` (small protocol) or `jmap-client` (Stalwart) |
 | SMTP | `lettre` |
 | Parse / build mail | `mail-parser`, `mail-builder` (Stalwart) |
 | Sieve | `sieve-rs` (Stalwart) |
 | Search | `tantivy` |
-| Storage | `rusqlite` or `sqlx` (SQLite) |
+| Storage | `rusqlite` with bundled SQLite |
 | HTML sanitising | `ammonia` |
 | Credentials | `keyring` |
 | CLI | `clap` |
@@ -204,4 +223,6 @@ Decided:
 - Daemon lifecycle: started on demand and exiting when idle by default, always on as an opt-in setting later.
 - Version mismatch: a newer client replaces an unused daemon; an older client never replaces a newer one (§5).
 - Action definitions live in `finchpost-proto`, not in the core, so that clients do not link the engine (§5).
+- Command names: mail verbs are one word, management commands are grouped (§5).
+- Sync covers all folders with full mail. The password is typed at a prompt or piped in, never passed as an argument.
 - License: AGPL-3.0-or-later, so that distributed or network-hosted forks stay open source. `sieve-rs` is AGPL-3.0-only, so builds that include it are effectively AGPLv3.

@@ -4,7 +4,7 @@ Cross-platform, local-first mail client in Rust. One engine (`finchpostd`) with 
 
 `AGENTS.md` is a symlink to this file. Edit `CLAUDE.md` only.
 
-**Status: M0 is done, M1 is next.** So far there is only the skeleton: `finchpost ping` reaches `finchpostd`, which starts when needed and exits when idle, and actions are defined through `#[derive(Action)]`.
+**Status: M1 is done, M2 is next.** `finchpostd` syncs one IMAP account, read-only on the server, and the CLI reads it offline: `account add`, `sync`, `status`, `ls`, `read`, `thread`, `autostart`. Nothing changes or sends mail yet, and there is no MCP server or GUI.
 
 - [docs/DESIGN.md](docs/DESIGN.md): vision, architecture, agent safety. Read it before designing anything.
 - [ROADMAP.md](ROADMAP.md): milestones and open decisions. Check the current milestone before starting work.

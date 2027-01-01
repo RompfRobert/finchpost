@@ -720,7 +720,6 @@ name = "finchpost-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "finchpost-proto",
  "io-imap",
  "io-sasl",
@@ -736,7 +735,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
- "url",
  "zstd",
 ]
 
@@ -2289,7 +2287,6 @@ dependencies = [
  "form_urlencoded",
  "idna",
  "percent-encoding",
- "serde",
 ]
 
 [[package]]
