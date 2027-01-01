@@ -17,6 +17,8 @@ use finchpost_proto::transport::prepare_data_dir;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use sha2::{Digest, Sha256};
 
+use crate::thread;
+
 /// How to log in. The password is in the keychain, not here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Login {
@@ -108,7 +110,7 @@ pub struct Listed {
 }
 
 /// One step per schema version, which is `PRAGMA user_version`. Only ever add to the end.
-const MIGRATIONS: &[&str] = &["
+pub(crate) const MIGRATIONS: &[&str] = &["
 CREATE TABLE accounts (
     id INTEGER PRIMARY KEY,
     address TEXT NOT NULL UNIQUE,
@@ -158,6 +160,7 @@ CREATE TABLE message_ids (
     PRIMARY KEY (account, message_id, message)
 ) WITHOUT ROWID;
 CREATE INDEX message_ids_message ON message_ids (message);
+CREATE INDEX messages_thread ON messages (thread);
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
 "];
 
@@ -519,6 +522,20 @@ impl Store {
         found.pop().with_context(|| format!("no message {id}"))
     }
 
+    /// The messages of a thread that some folder still lists, oldest first.
+    pub fn thread(&self, account: i64, thread: i64) -> Result<Vec<Message>> {
+        let mut query = self.db.prepare(&format!(
+            "SELECT {MESSAGE} FROM messages m
+             WHERE m.account = ?1 AND m.thread = ?2 AND EXISTS (
+                 SELECT 1 FROM placements p
+                 JOIN folders f ON f.id = p.folder AND f.uidvalidity = p.uidvalidity
+                 WHERE p.message = m.id)
+             ORDER BY m.date, m.sha256"
+        ))?;
+        let rows = query.query_map(params![account, thread], message_from)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The raw bytes of a message.
     pub fn blob(&self, hash: &str) -> Result<Vec<u8>> {
         // The hash becomes a path.
@@ -622,7 +639,7 @@ fn forget_server_state(tx: &Transaction, account: i64) -> rusqlite::Result<()> {
 }
 
 /// The row of this message, which the account has once however often it is placed.
-fn insert_message(
+pub(crate) fn insert_message(
     tx: &Transaction,
     account: i64,
     hash: &str,
@@ -647,13 +664,7 @@ fn insert_message(
         |r| r.get(0),
     )?;
     if new > 0 {
-        for id in &header.message_ids {
-            tx.execute(
-                "INSERT OR IGNORE INTO message_ids (account, message_id, message)
-                 VALUES (?1, ?2, ?3)",
-                params![account, id, message],
-            )?;
-        }
+        thread::assign(tx, account, message, &header.message_ids)?;
     }
     Ok(message)
 }
@@ -1109,6 +1120,63 @@ mod tests {
         // Another account's mail is not visible.
         assert!(f.store.message(f.account + 1, "abcd1").is_err());
         assert!(f.store.blob("../../finchpost.db").is_err());
+    }
+
+    #[test]
+    fn a_thread_lists_each_placed_message_once_oldest_first() {
+        let mut f = Fixture::new();
+        f.add(7, &[1, 2, 3, 4]);
+        let mut bodies = [
+            body(1, "reply"),
+            body(2, "root"),
+            body(3, "gone"),
+            body(4, "alone"),
+        ];
+        for (body, date) in bodies.iter_mut().zip([30, 10, 20, 40]) {
+            body.header.date = Some(date);
+        }
+        bodies[0].header.message_ids.push("root@example.org".into());
+        bodies[2].header.message_ids.push("root@example.org".into());
+        f.store.attach(f.inbox, 7, &bodies).unwrap();
+        // The root is also in another folder.
+        let archive = f.store.add_folder(f.account, "Archive").unwrap();
+        f.store
+            .apply_delta(archive, 3, None, &upserts(&[9], &[]))
+            .unwrap();
+        let mut copy = body(9, "root");
+        copy.header.date = Some(10);
+        f.store.attach(archive, 3, &[copy]).unwrap();
+
+        let listed = f.store.list(f.inbox, false, 10).unwrap();
+        let find = |subject: &str| {
+            let found = listed.iter().find(|l| l.message.subject == subject);
+            found.unwrap().message.thread.unwrap()
+        };
+        let thread = find("reply");
+        assert_eq!(find("root"), thread);
+        assert_ne!(find("alone"), thread);
+        let subjects = |f: &Fixture, account: i64| -> Vec<String> {
+            let messages = f.store.thread(account, thread).unwrap();
+            messages.into_iter().map(|m| m.subject).collect()
+        };
+        assert_eq!(subjects(&f, f.account), ["root", "gone", "reply"]);
+        assert!(subjects(&f, f.account + 1).is_empty());
+
+        // A message that left every folder is not listed, and still links its thread.
+        let removed = Delta {
+            removed: std::iter::once(3..=3).collect(),
+            ..Delta::default()
+        };
+        f.store.apply_delta(f.inbox, 7, None, &removed).unwrap();
+        assert_eq!(subjects(&f, f.account), ["root", "reply"]);
+        // A generation that is not listed yet does not count.
+        f.add(8, &[1]);
+        let mut pending = body(1, "new");
+        pending.header.message_ids = vec!["gone@example.org".into()];
+        f.store.attach(f.inbox, 8, &[pending]).unwrap();
+        assert_eq!(subjects(&f, f.account), ["root", "reply"]);
+        assert!(f.store.switch_generation(f.inbox, 8).unwrap());
+        assert_eq!(subjects(&f, f.account), ["new", "root"]);
     }
 
     #[test]
