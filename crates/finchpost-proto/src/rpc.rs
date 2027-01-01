@@ -1,6 +1,6 @@
 //! JSON-RPC 2.0, one JSON object per line.
 
-use std::io;
+use std::{fmt, io};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,13 +54,23 @@ pub const VERSION_MISMATCH: i64 = -32001;
 /// contract: neither the code nor the shape may change.
 pub const RETIRING: i64 = -32002;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct Request {
     pub jsonrpc: String,
     pub id: Value,
     pub method: String,
     #[serde(default)]
     pub params: Value,
+}
+
+// Not derived: `params` may hold a secret, here as a plain string.
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("id", &self.id)
+            .field("method", &self.method)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Request {
@@ -162,6 +172,15 @@ mod tests {
     fn read(input: &[u8]) -> io::Result<Option<Vec<u8>>> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         runtime.block_on(read_line(&mut &*input))
+    }
+
+    /// Params are on their way to a handler or the daemon, and may hold a password.
+    #[test]
+    fn a_request_is_printed_without_its_params() {
+        let request = Request::new(0, "a_b", serde_json::json!({ "password": "hunter2" }));
+        let debug = format!("{request:?}");
+        assert!(debug.contains("a_b"), "{debug}");
+        assert!(!debug.contains("hunter2"), "{debug}");
     }
 
     #[test]

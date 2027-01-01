@@ -12,8 +12,33 @@ use crate::rpc;
 
 /// Implements [`trait@Action`] for a struct. Its doc comment is the help text (first paragraph).
 ///
-/// `name` (one lowercase word), `tier` and `output` are required, `human_only` is a flag.
+/// `name`, `tier` and `output` are required, `human_only` is a flag. The name is `word` or
+/// `group_verb`: `account_add` is the JSON-RPC method, and `finchpost account add` in the CLI.
+///
+/// One field may be `#[action(secret)]`. It is a [`Secret`] that the CLI asks for instead of
+/// taking it as an argument, so it needs `#[arg(skip)]` too.
 pub use finchpost_macros::Action;
+
+/// A password or token. `Debug` shows nothing of it, and on the wire it is a plain string.
+// No `FromStr` or `From<String>`: clap would then accept it as an argument.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: String) -> Secret {
+        Secret(value)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
 
 /// What a caller must be allowed to do to run an action (DESIGN §8). Not enforced yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,13 +52,15 @@ pub enum Tier {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActionMeta {
-    /// The CLI subcommand and the JSON-RPC method.
+    /// The JSON-RPC method: `word`, or `group_verb` for the CLI's `group verb`.
     pub name: &'static str,
     /// The help text.
     pub about: &'static str,
     pub tier: Tier,
     /// Never offered through MCP.
     pub human_only: bool,
+    /// The [`Secret`] field, which is not a CLI argument.
+    pub secret: Option<&'static str>,
 }
 
 /// One feature. Derive it, then list it in [`AnyAction`].
@@ -94,7 +121,38 @@ pub struct ActionMeta {
 /// struct A {}
 /// ```
 ///
-/// A name is one lowercase word, and `hello` belongs to the transport:
+/// A grouped action, with a password that is never on the command line:
+///
+/// ```
+/// use finchpost_proto::{Action, Pong, Secret};
+/// use serde::{Deserialize, Serialize};
+///
+/// /// Help.
+/// #[derive(Action, clap::Args, Serialize, Deserialize)]
+/// #[action(name = "a_b", tier = "admin", output = Pong)]
+/// struct A {
+///     #[action(secret)]
+///     #[arg(skip)]
+///     password: Secret,
+/// }
+/// ```
+///
+/// A secret field must be a [`Secret`]:
+///
+/// ```compile_fail
+/// # use finchpost_proto::{Action, Pong};
+/// # use serde::{Deserialize, Serialize};
+/// /// Help.
+/// #[derive(Action, clap::Args, Serialize, Deserialize)]
+/// #[action(name = "a", tier = "admin", output = Pong)]
+/// struct A {
+///     #[action(secret)]
+///     #[arg(skip)]
+///     password: String,
+/// }
+/// ```
+///
+/// A name is `word` or `group_verb`, and `hello` belongs to the transport:
 ///
 /// ```compile_fail
 /// # use finchpost_proto::{Action, Pong};
@@ -147,6 +205,11 @@ pub trait Action: Serialize + DeserializeOwned + clap::Args {
     const META: ActionMeta;
     /// What the daemon answers. `Display` is what the CLI prints without `--json`.
     type Output: Serialize + DeserializeOwned + fmt::Display;
+
+    /// The field named by `META.secret`.
+    fn secret_mut(&mut self) -> Option<&mut Secret> {
+        None
+    }
 }
 
 /// Turns a list of actions into an enum with one variant each, which is a registry:
@@ -156,10 +219,11 @@ pub trait Action: Serialize + DeserializeOwned + clap::Args {
 /// - `decode(method, params)`: a request, as the daemon reads it. The error is the JSON-RPC code
 ///   and message.
 /// - `request()`: the method and params, as a client sends them.
+/// - `secret_mut()`: the secret a client has to fill in before that, with its field name.
 /// - `render(result, json)`: the daemon's answer, as the CLI prints it.
-/// - `clap::Subcommand`: the CLI subcommands.
+/// - `clap::Subcommand`: the CLI subcommands, `group_verb` nested as `group verb`.
 ///
-/// Names are unique:
+/// Names are unique, and no group has the name of an action:
 ///
 /// ```
 /// # use finchpost_proto::{Action, Pong, actions};
@@ -230,6 +294,17 @@ macro_rules! actions {
                 }
             }
 
+            $vis fn secret_mut(
+                &mut self,
+            ) -> ::std::option::Option<(&'static str, &mut $crate::Secret)> {
+                match self {
+                    $(Self::$action(action) => {
+                        let name = <$action as $crate::Action>::META.secret?;
+                        $crate::Action::secret_mut(action).map(|secret| (name, secret))
+                    }),+
+                }
+            }
+
             $vis fn render(
                 &self,
                 result: $crate::serde_json::Value,
@@ -243,7 +318,8 @@ macro_rules! actions {
 
         impl $crate::clap::Subcommand for $registry {
             fn augment_subcommands(command: $crate::clap::Command) -> $crate::clap::Command {
-                command$(.subcommand($crate::actions::subcommand::<$action>()))+
+                $(let command = $crate::actions::add_subcommand::<$action>(command);)+
+                command
             }
 
             fn augment_subcommands_for_update(
@@ -253,7 +329,9 @@ macro_rules! actions {
             }
 
             fn has_subcommand(name: &str) -> bool {
-                Self::ALL.iter().any(|meta| meta.name == name)
+                Self::ALL
+                    .iter()
+                    .any(|meta| meta.name.split('_').next() == Some(name))
             }
         }
 
@@ -262,8 +340,8 @@ macro_rules! actions {
                 matches: &$crate::clap::ArgMatches,
             ) -> ::std::result::Result<Self, $crate::clap::Error> {
                 $(
-                    if let Some((name, matches)) = matches.subcommand()
-                        && name == <$action as $crate::Action>::META.name
+                    if let Some(matches) =
+                        $crate::actions::matched(<$action as $crate::Action>::META.name, matches)
                     {
                         return <$action as $crate::clap::FromArgMatches>::from_arg_matches(matches)
                             .map(Self::$action);
@@ -287,7 +365,8 @@ macro_rules! actions {
 
 // What `actions!` expands to calls these.
 
-/// Fails the build on a name that is listed twice, or that the transport or clap already use.
+/// Fails the build on a name that is listed twice, that the transport or clap already use, or
+/// that is also a group.
 #[doc(hidden)]
 pub const fn check_names(actions: &[ActionMeta]) {
     const fn same(a: &str, b: &str) -> bool {
@@ -298,17 +377,33 @@ pub const fn check_names(actions: &[ActionMeta]) {
         }
         i == a.len() && i == b.len()
     }
+    const fn in_group(name: &str, group: &str) -> bool {
+        name.len() > group.len()
+            && name.as_bytes()[group.len()] == b'_'
+            && same(name.split_at(group.len()).0, group)
+    }
+    const fn is_help_verb(name: &str) -> bool {
+        name.len() >= 5 && same(name.split_at(name.len() - 5).1, "_help")
+    }
     let mut i = 0;
     while i < actions.len() {
         let name = actions[i].name;
         // The derive refuses these too, but `Action` can be implemented by hand.
         assert!(
-            !same(name, "hello") && !same(name, "help"),
+            !same(name, "hello")
+                && !same(name, "help")
+                && !in_group(name, "help")
+                && !is_help_verb(name),
             "reserved action name"
         );
         let mut j = i + 1;
         while j < actions.len() {
-            assert!(!same(name, actions[j].name), "duplicate action name");
+            let other = actions[j].name;
+            assert!(!same(name, other), "duplicate action name");
+            assert!(
+                !in_group(name, other) && !in_group(other, name),
+                "a group has the name of an action"
+            );
             j += 1;
         }
         i += 1;
@@ -325,7 +420,13 @@ pub fn decode<A: Action>(params: Value) -> Result<A, (i64, String)> {
         params if params.is_object() => params,
         _ => return Err(invalid("params must be an object".into())),
     };
-    serde_json::from_value(params).map_err(|e| invalid(e.to_string()))
+    serde_json::from_value(params).map_err(|e| {
+        invalid(match A::META.secret {
+            // serde repeats a value it did not expect, which may be the secret.
+            Some(_) => "invalid params, details withheld as this action takes a secret".into(),
+            None => e.to_string(),
+        })
+    })
 }
 
 #[doc(hidden)]
@@ -344,11 +445,43 @@ pub fn render<A: Action>(result: Value, json: bool) -> serde_json::Result<String
 }
 
 #[doc(hidden)]
-pub fn subcommand<A: Action>() -> clap::Command {
+pub fn add_subcommand<A: Action>(command: clap::Command) -> clap::Command {
+    let name = A::META.name;
+    let (group, verb) = match name.split_once('_') {
+        Some((group, verb)) => (Some(group), verb),
+        None => (None, name),
+    };
     // Set afterwards: clap's derive takes the same from the doc comment, with its own rules.
-    A::augment_args(clap::Command::new(A::META.name))
+    let leaf = A::augment_args(clap::Command::new(verb))
         .about(A::META.about)
-        .long_about(None)
+        .long_about(None);
+    let Some(group) = group else {
+        return command.subcommand(leaf);
+    };
+    let command = if command.find_subcommand(group).is_some() {
+        command
+    } else {
+        command.subcommand(
+            clap::Command::new(group)
+                .about(format!("{group} commands"))
+                .subcommand_required(true)
+                .arg_required_else_help(true),
+        )
+    };
+    command.mut_subcommand(group, |group| group.subcommand(leaf))
+}
+
+/// The arguments of the action `name`, if that is the one on the command line.
+#[doc(hidden)]
+pub fn matched<'a>(name: &str, mut matches: &'a clap::ArgMatches) -> Option<&'a clap::ArgMatches> {
+    for word in name.split('_') {
+        let (found, below) = matches.subcommand()?;
+        if found != word {
+            return None;
+        }
+        matches = below;
+    }
+    Some(matches)
 }
 
 /// Check that the daemon is running.

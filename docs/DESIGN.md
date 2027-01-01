@@ -74,7 +74,7 @@ pub struct Ping {}
 actions! { pub enum AnyAction { Ping } }
 ```
 
-The derive records name, help text (the doc comment), permission tier, output type and `human_only`. The one list in `actions!` produces the `clap` subcommand, the JSON-RPC method and the output format (text or `--json`), and the daemon does not compile until every listed action has a handler. The MCP tool with its JSON Schema as input schema (`message_move`) arrives in M2 and the Tauri command binding in M3, from the same definition. Names are one word so far; grouped names such as `finchpost message move` are not decided yet. Adding a feature means adding an action; all three front ends get it for free.
+The derive records name, help text (the doc comment), permission tier, output type and `human_only`. The one list in `actions!` produces the `clap` subcommand, the JSON-RPC method and the output format (text or `--json`), and the daemon does not compile until every listed action has a handler. The MCP tool with its JSON Schema as input schema (`account_add`) arrives in M2 and the Tauri command binding in M3, from the same definition. Mail verbs are one word (`ls`, `read`, `thread`, `move`, `search`, `flag`, `tag`, `compose`, `reply`, `approve`, `sync`, `status`, `ping`) and management commands are grouped (`account add`, `rule add`, `rule test`, `autostart enable`): the action `account_add` is that JSON-RPC method and MCP tool name, and `finchpost account add` in the CLI. A field marked `#[action(secret)]`, such as a password, is never a command line argument: the CLI asks for it with a hidden prompt, or reads one line from stdin. Adding a feature means adding an action; all three front ends get it for free.
 
 ### Storage
 
@@ -140,7 +140,7 @@ finchpost mcp                                  # run the MCP server on stdio
 
 ### MCP — `finchpost mcp`
 
-Built on `rmcp`. Tools are generated from the Action registry (`message_search`, `message_read`, `message_move`, `draft_create`, `rule_add`, …), plus MCP resources for folders and saved searches. The server is a client of `finchpostd` like the others, so the GUI shows agent actions live.
+Built on `rmcp`. Tools are generated from the Action registry (`search`, `read`, `move`, `compose`, `rule_add`, …), plus MCP resources for folders and saved searches. The server is a client of `finchpostd` like the others, so the GUI shows agent actions live.
 
 ### GUI
 

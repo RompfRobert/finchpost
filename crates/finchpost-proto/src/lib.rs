@@ -18,7 +18,7 @@ pub const PROTOCOL: u32 = 1;
 /// Exit code of `finchpostd` when another daemon already serves the data directory.
 pub const EXIT_ALREADY_RUNNING: u8 = 10;
 
-pub use actions::{Action, ActionMeta, AnyAction, Ping, Pong, Tier};
+pub use actions::{Action, ActionMeta, AnyAction, Ping, Pong, Secret, Tier};
 
 // For what `actions!` expands to.
 #[doc(hidden)]
