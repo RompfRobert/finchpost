@@ -27,7 +27,7 @@ Done when: a daily inbox is readable offline from the CLI.
 - [x] Credentials in the OS keychain
 - [x] `finchpost account add` sets up the IMAP account: the login is checked before anything is saved, and the password comes from a hidden prompt or stdin
 - [x] IMAP sync for one account, including CONDSTORE/QRESYNC and UID validity changes
-- [ ] IMAP IDLE for new mail
+- [x] IMAP IDLE for new mail
 - [ ] Opt-in setting to keep `finchpostd` running in the background, started at login on all three platforms
 - [x] Threading
 - [x] `finchpost ls`, `read`, `thread`, `sync`, `status`, all with `--json`

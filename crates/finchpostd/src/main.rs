@@ -5,7 +5,7 @@
 //!
 //! It exits with 0 when no connection has been open and no work busy for 60 s
 //! (`FINCHPOST_IDLE_MS`), or to make room for a newer version. Clients start it with
-//! `--background`.
+//! `--background`. With an account it syncs from the start; waiting for new mail is not busy.
 //!
 //! Retiring does not wait for busy work: async work is cut at its next await, blocking work
 //! gets [`SHUTDOWN_GRACE`], then the process exits. So all work must be safe to cut off.
@@ -111,6 +111,8 @@ fn run() -> anyhow::Result<ExitCode> {
         .build()?;
     let served = runtime.block_on(async {
         let listener = Listener::bind(&dir)?;
+        // With an account, its sync starts now and not with the first `sync`.
+        daemon.engine.start().await;
         let mut accepting = tokio::spawn(accept(listener, daemon));
         tokio::select! {
             // It only ends by panicking: fail, do not stay around unreachable.
@@ -428,7 +430,10 @@ async fn ping(_: Daemon, Ping {}: Ping) -> anyhow::Result<Pong> {
 }
 
 async fn account_add(daemon: Daemon, add: AccountAdd) -> anyhow::Result<AccountAdded> {
-    daemon.engine.account_add(add).await
+    let added = daemon.engine.account_add(add).await;
+    // Also after a failure, which can have stopped the task of the account there was.
+    daemon.engine.start().await;
+    added
 }
 
 async fn sync(daemon: Daemon, SyncMail {}: SyncMail) -> anyhow::Result<Synced> {

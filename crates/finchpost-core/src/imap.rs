@@ -11,6 +11,7 @@ use std::io;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use finchpost_proto::{Secret, text};
@@ -20,6 +21,7 @@ use io_imap::codec::fragmentizer::Fragmentizer;
 use io_imap::codec::imap_types::command::{CommandBody, FetchModifier, SelectParameter};
 use io_imap::codec::imap_types::core::{TagGenerator, Vec1};
 use io_imap::coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield};
+use io_imap::rfc2177::idle::{ImapIdle, ImapIdleError, ImapIdleOptions, ImapIdleYield};
 use io_imap::rfc3501::examine::ImapMailboxExamineOptions;
 use io_imap::rfc3501::fetch::ImapMessageFetchError;
 use io_imap::rfc3501::login::ImapLoginOptions;
@@ -58,12 +60,15 @@ pub const MAX_BODY: u32 = 100 * 1024 * 1024;
 const MAX_RESPONSE: u32 = MAX_BODY + (1 << 20);
 /// Everything one command may send back.
 const MAX_REPLY: usize = MAX_BODY as usize + (28 << 20);
-/// The same while logging in, when nothing large is due.
+/// The same while logging in or idling, when nothing large is due.
 const MAX_LOGIN_REPLY: usize = 1 << 20;
 const MAX_RESPONSES: usize = 4 << 20;
 /// A command may take five timeouts, for a server that sends keepalive lines while it works, and
 /// one more for each of these it sends.
 const PROGRESS: usize = 64 << 10;
+/// The most a server gets to answer `DONE`. A connection that died during `IDLE` only shows
+/// here, and someone may be waiting for it.
+const DONE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -197,6 +202,8 @@ pub struct Changes {
 pub struct Selected {
     pub uid_validity: u32,
     pub exists: u32,
+    /// `None` if the server did not say.
+    pub uid_next: Option<u32>,
     /// `None` if the folder keeps no mod-sequences or was opened with [`Examine::Plain`].
     pub modseq: Option<u64>,
     /// Only [`Examine::QResync`] reports any.
@@ -209,6 +216,7 @@ pub struct Connection {
     /// As announced after the login.
     pub capabilities: Capabilities,
     unselect: bool,
+    idle: bool,
     selected: bool,
     /// See [`Connection::no_such_folder`].
     missing: bool,
@@ -250,13 +258,14 @@ impl Connection {
         .map_err(|err| {
             let text = hide(err.to_string(), user, password.expose());
             match err.status() {
-                Some(_) => refused(text),
-                None => failed(text),
+                Some(status) if !says_later(status) => refused(text),
+                _ => failed(text),
             }
         })?;
 
         wire.limit = MAX_REPLY;
-        let unselect = Capability::try_from("UNSELECT").is_ok_and(|u| capability.contains(&u));
+        let has = |name| Capability::try_from(name).is_ok_and(|c| capability.contains(&c));
+        let (unselect, idle) = (has("UNSELECT"), has("IDLE"));
         Ok(Connection {
             wire,
             capabilities: Capabilities {
@@ -264,6 +273,7 @@ impl Connection {
                 qresync: capability.contains(&Capability::QResync),
             },
             unselect,
+            idle,
             selected: false,
             missing: false,
         })
@@ -366,6 +376,7 @@ impl Connection {
         Ok(Selected {
             uid_validity: uid_validity.get(),
             exists,
+            uid_next: data.uid_next.map(NonZeroU32::get),
             modseq,
             changes,
         })
@@ -500,6 +511,23 @@ impl Connection {
         self.wire.rejected
     }
 
+    /// Whether the server offers [`idle`](Self::idle).
+    pub fn can_idle(&self) -> bool {
+        self.idle
+    }
+
+    /// `IDLE` on the open folder until the server reports a change, `stop` completes or `most`
+    /// is over, and then `DONE`. `true` if there was a change.
+    ///
+    /// Dropping this leaves the connection unusable: to end the wait, complete `stop`.
+    pub async fn idle(
+        &mut self,
+        most: Duration,
+        stop: impl Future<Output = ()>,
+    ) -> Result<bool, Error> {
+        self.wire.idle(most, stop).await
+    }
+
     pub async fn logout(mut self) -> Result<(), Error> {
         Ok(self.wire.logout().await?)
     }
@@ -563,6 +591,14 @@ impl Connection {
             }
         }
     }
+}
+
+/// A refused login that is the server's trouble and not the password's: it counts as a failure,
+/// which is worth another try.
+fn says_later(status: &ImapStatusError) -> bool {
+    status.code_bytes().is_some_and(|code| {
+        code.eq_ignore_ascii_case(b"UNAVAILABLE") || code.eq_ignore_ascii_case(b"INUSE")
+    })
 }
 
 /// A `NO` with no code or `NONEXISTENT`. Others, such as `UNAVAILABLE`, leave the folder there.
@@ -814,6 +850,108 @@ impl Wire {
             socket.flush().await
         })
         .await
+    }
+}
+
+impl Wire {
+    /// See [`Connection::idle`]. Not [`run`](ImapClientAsync::run): its timeout and slowness
+    /// limit would end the wait.
+    async fn idle(
+        &mut self,
+        most: Duration,
+        stop: impl Future<Output = ()>,
+    ) -> Result<bool, Error> {
+        if std::mem::replace(&mut self.broken, true) {
+            return Err(failed("the connection is unusable after an error"));
+        }
+        let (timeout, limit) = (self.timeout, self.limit);
+        self.limit = MAX_LOGIN_REPLY;
+        // Set to send `DONE`. The refresh of `io-imap` is never due.
+        let done = Arc::new(AtomicBool::new(false));
+        let options = ImapIdleOptions {
+            timeout: Some(Duration::MAX),
+        };
+        let mut coroutine = ImapIdle::new(done.clone(), options);
+        let over = async {
+            tokio::select! {
+                () = stop => {}
+                () = tokio::time::sleep(most) => {}
+            }
+        };
+        let mut over = std::pin::pin!(over);
+        let mut buf = [0; 16 * 1024];
+        let mut arg: Option<&[u8]> = None;
+        let mut progress = Progress::new();
+        let (mut answered, mut closed, mut changed) = (false, false, false);
+        let mut tag;
+        loop {
+            match coroutine.resume(&mut self.fragmentizer, arg.take()) {
+                ImapCoroutineState::Complete(Ok(())) => {
+                    (self.timeout, self.limit, self.broken) = (timeout, limit, false);
+                    return Ok(changed);
+                }
+                // A `NO` to `IDLE`, not one to `DONE`: that one fails like any other error.
+                ImapCoroutineState::Complete(Err(
+                    err @ (ImapIdleError::No(_) | ImapIdleError::Bad(_)),
+                )) if !done.load(Ordering::SeqCst) => {
+                    (self.timeout, self.limit, self.broken) = (timeout, limit, false);
+                    return Err(refused(err));
+                }
+                ImapCoroutineState::Complete(Err(err)) => return Err(failed(err)),
+                ImapCoroutineState::Yielded(ImapIdleYield::WantsTag) => {
+                    tag = self.tags.generate();
+                    arg = Some(tag.as_ref().as_bytes());
+                }
+                ImapCoroutineState::Yielded(ImapIdleYield::WantsWrite(bytes)) => {
+                    // `DONE`: from here on the server has to answer, and soon.
+                    if done.load(Ordering::SeqCst) {
+                        self.timeout = timeout.min(DONE_TIMEOUT);
+                        progress.since = Instant::now();
+                    }
+                    self.write(&bytes).await?;
+                }
+                ImapCoroutineState::Yielded(ImapIdleYield::Event(event)) => {
+                    // Not the keepalives, such as `OK Still here`: those are no mailbox data.
+                    if !event.data.is_empty() {
+                        changed = true;
+                        done.store(true, Ordering::SeqCst);
+                    }
+                }
+                ImapCoroutineState::Yielded(ImapIdleYield::WantsRead) => {
+                    if closed {
+                        return Err(failed("the server closed the connection"));
+                    }
+                    // Nothing borrows `buf` from here on.
+                    arg = None;
+                    // The first answer and the one to `DONE` are due; in between the server
+                    // may be silent for as long as it likes.
+                    let n = if !answered || done.load(Ordering::SeqCst) {
+                        self.read(&mut buf, &mut progress).await?
+                    } else {
+                        let socket = self.socket()?;
+                        let read = tokio::select! {
+                            biased;
+                            // Resumed without bytes, the coroutine sends `DONE`.
+                            () = &mut over => {
+                                done.store(true, Ordering::SeqCst);
+                                continue;
+                            }
+                            read = socket.read(&mut buf) => read,
+                        };
+                        let n = read.map_err(|err| {
+                            failed(format!("reading from the server failed: {err}"))
+                        })?;
+                        progress.received += n;
+                        if progress.received > self.limit {
+                            return Err(failed("the server sent too much"));
+                        }
+                        n
+                    };
+                    (answered, closed) = (true, n == 0);
+                    arg = Some(&buf[..n]);
+                }
+            }
+        }
     }
 }
 

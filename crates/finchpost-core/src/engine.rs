@@ -1,15 +1,23 @@
 //! Account tasks: runs syncs and answers the daemon's actions.
 //!
 //! One task per account owns its [`Syncer`], and so its connection, and runs one pass at a time.
-//! Reading mail needs neither: it comes from the store.
+//! After a full pass it waits on `INBOX`, syncs that alone when the server reports a change, and
+//! after a while does a full pass again. After a failure it pauses, longer each time. Reading mail
+//! needs neither: it comes from the store.
 //!
-//! A request waits for a pass that started after it: those that arrive during one share the next.
-//! A pass does not depend on anyone waiting for it.
+//! After a refused login, or a keychain that gave no password, only a request or `account add`
+//! tries again: repeated wrong passwords get accounts locked, and each read of the keychain can
+//! prompt the user.
+//!
+//! A request ends a wait or a pause. It waits for a full pass that started after it: those that
+//! arrive during one share the next. A pass does not depend on anyone waiting for it, and only a
+//! pass counts as busy.
 //!
 //! The futures here can be cut at any await, as a retiring daemon does.
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use finchpost_proto::{
@@ -18,6 +26,7 @@ use finchpost_proto::{
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::imap::{Connection, TIMEOUT, default_tls};
 use crate::mime;
@@ -39,8 +48,37 @@ const MAX_ROWS: usize = 8 << 20;
 /// Called when a pass begins. What it returns is dropped when the pass is over.
 pub type Busy = Arc<dyn Fn() -> Box<dyn Send> + Send + Sync>;
 
+/// How the task of the account times its work.
+#[derive(Debug, Clone, Copy)]
+pub struct Intervals {
+    /// From one full pass to the next, unless a request or a failure brings it forward.
+    pub idle: Duration,
+    /// The pause after a failure. It doubles with each that follows,
+    pub retry: Duration,
+    /// up to this.
+    pub retry_max: Duration,
+    /// The least time between two syncs of `INBOX` that the server asks for.
+    pub gap: Duration,
+    /// A wait that lasted this long shows that the connection works: the next pause is the first.
+    pub settled: Duration,
+}
+
+impl Default for Intervals {
+    fn default() -> Self {
+        Intervals {
+            idle: Duration::from_secs(10 * 60),
+            retry: Duration::from_secs(5),
+            retry_max: Duration::from_secs(5 * 60),
+            gap: Duration::from_secs(5),
+            settled: Duration::from_secs(60),
+        }
+    }
+}
+
 /// The mail of one data directory.
 pub struct Engine {
+    /// Applies to a task that starts after it is set.
+    pub intervals: Intervals,
     store: SharedStore,
     keychain: Arc<Keychain>,
     busy: Busy,
@@ -48,9 +86,12 @@ pub struct Engine {
     worker: Mutex<Option<Worker>>,
 }
 
+/// Who waits for a full pass.
+type Request = oneshot::Sender<Arc<Report>>;
+
 /// The task of the account. It ends once `requests` is dropped and it has answered them all.
 struct Worker {
-    requests: mpsc::UnboundedSender<oneshot::Sender<Arc<Report>>>,
+    requests: mpsc::UnboundedSender<Request>,
     task: JoinHandle<()>,
 }
 
@@ -62,10 +103,20 @@ impl Engine {
 
     pub fn new(store: Store, keychain: Keychain, busy: Busy) -> Engine {
         Engine {
+            intervals: Intervals::default(),
             store: Arc::new(Mutex::new(store)),
             keychain: Arc::new(keychain),
             busy,
             worker: Mutex::new(None),
+        }
+    }
+
+    /// Starts the task of the account, if there is an account and no task yet.
+    pub async fn start(&self) {
+        let mut worker = self.worker.lock().await;
+        // A store that cannot be read fails `sync` and `status` too, which say so.
+        if let Ok(Some(_)) = account(&self.store).await {
+            self.running(&mut worker);
         }
     }
 
@@ -122,12 +173,9 @@ impl Engine {
         let reply = {
             let mut worker = self.worker.lock().await;
             account(&self.store).await?.context(NO_ACCOUNT)?;
-            // One that panicked is replaced.
-            worker.take_if(|worker| worker.requests.is_closed());
-            let worker = worker.get_or_insert_with(|| self.spawn_worker());
             let (sender, reply) = oneshot::channel();
             // If it has just died, `reply` says so.
-            let _ = worker.requests.send(sender);
+            let _ = self.running(&mut worker).requests.send(sender);
             reply
         };
         let report = reply
@@ -284,11 +332,17 @@ impl Engine {
         Ok(Some(account.login))
     }
 
-    fn spawn_worker(&self) -> Worker {
-        let (requests, received) = mpsc::unbounded_channel();
-        let (store, keychain) = (self.store.clone(), self.keychain.clone());
-        let task = tokio::spawn(work(store, keychain, self.busy.clone(), received));
-        Worker { requests, task }
+    /// The task of the account, spawned if there is none.
+    fn running<'a>(&self, worker: &'a mut Option<Worker>) -> &'a Worker {
+        // One that panicked is replaced.
+        worker.take_if(|worker| worker.requests.is_closed());
+        worker.get_or_insert_with(|| {
+            let (requests, received) = mpsc::unbounded_channel();
+            let (store, keychain) = (self.store.clone(), self.keychain.clone());
+            let (busy, intervals) = (self.busy.clone(), self.intervals);
+            let task = tokio::spawn(work(store, keychain, busy, intervals, received));
+            Worker { requests, task }
+        })
     }
 }
 
@@ -414,58 +468,151 @@ async fn work(
     store: SharedStore,
     keychain: Arc<Keychain>,
     busy: Busy,
-    mut requests: mpsc::UnboundedReceiver<oneshot::Sender<Arc<Report>>>,
+    intervals: Intervals,
+    mut requests: mpsc::UnboundedReceiver<Request>,
 ) {
     // Made anew until that works, and then kept with its connection.
     let mut syncer = None;
-    while let Some(first) = requests.recv().await {
-        let mut waiting = vec![first];
+    // Those who wait for the next full pass.
+    let mut waiting = Vec::new();
+    let mut retry = intervals.retry;
+    loop {
         waiting.extend(std::iter::from_fn(|| requests.try_recv().ok()));
+        let no_password;
+        {
+            let _busy = busy();
+            let report;
+            (report, no_password) = pass(&store, &keychain, &mut syncer).await;
+            let report = Arc::new(report);
+            for reply in waiting.drain(..) {
+                let _ = reply.send(report.clone());
+            }
+        }
+
+        // Until the next one: on `INBOX` if that is in order, or else a pause.
+        if let Some(ready) = syncer.as_mut().filter(|syncer| syncer.inbox_synced()) {
+            let started = Instant::now();
+            let ended = watch(ready, &busy, &mut requests, intervals).await;
+            if started.elapsed() >= intervals.settled {
+                retry = intervals.retry;
+            }
+            match ended {
+                Ended::Due => continue,
+                Ended::Asked(Some(request)) => {
+                    waiting.push(request);
+                    continue;
+                }
+                Ended::Asked(None) => return,
+                Ended::Failed => {}
+            }
+        }
+        let parked = no_password || syncer.as_ref().is_some_and(Syncer::login_refused);
+        tokio::select! {
+            request = requests.recv() => match request {
+                Some(request) => waiting.push(request),
+                None => return,
+            },
+            () = sleep(retry), if !parked => {}
+        }
+        retry = retry.saturating_mul(2).min(intervals.retry_max);
+    }
+}
+
+/// How a wait on `INBOX` ended.
+enum Ended {
+    /// It is time for a full pass.
+    Due,
+    /// Someone asked for one, or, with `None`, nobody can any more.
+    Asked(Option<Request>),
+    Failed,
+}
+
+/// Waits on `INBOX` until the next full pass is due, and syncs it when the server reports a
+/// change.
+async fn watch(
+    syncer: &mut Syncer,
+    busy: &Busy,
+    requests: &mut mpsc::UnboundedReceiver<Request>,
+    intervals: Intervals,
+) -> Ended {
+    // Counted from the full pass: changes in `INBOX` must not keep the other folders waiting.
+    let due = Instant::now() + intervals.idle;
+    // When the last sync of `INBOX` for a change ended.
+    let mut synced: Option<Instant> = None;
+    loop {
+        let now = Instant::now();
+        if now >= due {
+            return Ended::Due;
+        }
+        let mut asked = None;
+        let stop = async { asked = Some(requests.recv().await) };
+        let changed = syncer.idle(due - now, stop).await;
+        if let Some(request) = asked {
+            return Ended::Asked(request);
+        }
+        match changed {
+            Ok(true) => {}
+            Ok(false) => return Ended::Due,
+            Err(_) => return Ended::Failed,
+        }
+        // A server that reports changes all the time gets no more than one sync per `gap`.
+        if let Some(synced) = synced {
+            tokio::select! {
+                request = requests.recv() => return Ended::Asked(request),
+                () = sleep_until(synced + intervals.gap) => {}
+            }
+        }
         let _busy = busy();
-        let report = Arc::new(pass(&store, &keychain, &mut syncer).await);
-        for reply in waiting {
-            let _ = reply.send(report.clone());
+        syncer.sync_inbox().await;
+        synced = Some(Instant::now());
+        if !syncer.inbox_synced() {
+            return Ended::Failed;
         }
     }
 }
 
+/// A full pass, and whether there was none because the keychain gave no password.
 async fn pass(
     store: &SharedStore,
     keychain: &Arc<Keychain>,
     syncer: &mut Option<Syncer>,
-) -> Report {
+) -> (Report, bool) {
+    let failed = |err: anyhow::Error| Report {
+        errors: vec![format!("{err:#}")],
+        ..Report::default()
+    };
     let ready = match syncer {
         Some(ready) => ready,
         None => match new_syncer(store, keychain).await {
-            Ok(new) => syncer.insert(new),
-            Err(err) => {
-                return Report {
-                    errors: vec![format!("{err:#}")],
-                    ..Report::default()
-                };
-            }
+            Ok(Ok(new)) => syncer.insert(new),
+            Ok(Err(err)) => return (failed(err), true),
+            Err(err) => return (failed(err), false),
         },
     };
-    ready.sync().await
+    (ready.sync().await, false)
 }
 
-/// With the password from the keychain. Why there is none is recorded for `status`.
-async fn new_syncer(store: &SharedStore, keychain: &Arc<Keychain>) -> Result<Syncer> {
+/// With the password from the keychain. The inner error says why the keychain gave none, and is
+/// recorded for `status`.
+async fn new_syncer(store: &SharedStore, keychain: &Arc<Keychain>) -> Result<Result<Syncer>> {
     let Account { id, login, .. } = account(store).await?.context(NO_ACCOUNT)?;
     let (name, keychain) = (entry_name(&login), keychain.clone());
-    let secrets = spawn_blocking(move || {
-        let password = keychain
-            .get(&name)?
-            .context("no password in the keychain, run `finchpost account add` again")?;
-        anyhow::Ok((password, default_tls()?))
+    let (password, tls) = spawn_blocking(move || {
+        // First: without TLS there is no need to ask the keychain.
+        let tls = default_tls()?;
+        let password = keychain.get(&name).and_then(|found| {
+            found.context("no password in the keychain, run `finchpost account add` again")
+        });
+        anyhow::Ok((password, tls))
     })
-    .await?;
-    match secrets {
-        Ok((password, tls)) => Ok(Syncer::new(store.clone(), id, login, password, tls)),
+    .await??;
+    match password {
+        Ok(password) => Ok(Ok(Syncer::new(store.clone(), id, login, password, tls))),
         Err(err) => {
             let error = format!("{err:#}");
-            with_store(store, move |store| store.set_sync_error(id, &error)).await?;
-            Err(err)
+            let recorded = with_store(store, move |store| store.set_sync_error(id, &error)).await;
+            // Not `?`: a failure to record must not have the keychain asked again by itself.
+            Ok(Err(recorded.err().unwrap_or(err)))
         }
     }
 }
@@ -474,7 +621,6 @@ async fn new_syncer(store: &SharedStore, keychain: &Arc<Keychain>) -> Result<Syn
 #[cfg(all(test, debug_assertions))]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
 
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};

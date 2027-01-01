@@ -1,5 +1,6 @@
 //! One pass over an account: brings the store in line with the server, folder by folder, and
-//! changes nothing there.
+//! changes nothing there. In between, [`Syncer::idle`] waits for `INBOX` to change, and
+//! [`Syncer::sync_inbox`] is a pass over that folder alone.
 //!
 //! Per folder, first the list of messages: what is new, changed or gone is applied in one
 //! transaction, together with the mod-sequence it is true for. Then the bodies that are missing
@@ -11,6 +12,7 @@
 //! to open.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,8 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use finchpost_proto::Secret;
 use rustls::ClientConfig;
+use tokio::time::{Instant, sleep_until};
 
-use crate::imap::{self, Capabilities, Connection, Examine, MAX_BODY, TIMEOUT};
+use crate::imap::{self, Capabilities, Connection, Examine, MAX_BODY, Selected, TIMEOUT};
 use crate::mime;
 use crate::store::{Body, Delta, Login, SharedStore, Store, with_store};
 
@@ -47,6 +50,30 @@ pub struct Report {
     pub errors: Vec<String>,
 }
 
+/// What `EXAMINE` says about a folder that changes with its mail: UIDVALIDITY, how many messages,
+/// the next UID and the mod-sequence.
+type Seen = (u32, u32, Option<u32>, Option<u64>);
+
+fn seen(selected: &Selected) -> Seen {
+    let Selected {
+        uid_validity,
+        exists,
+        uid_next,
+        modseq,
+        ..
+    } = *selected;
+    (uid_validity, exists, uid_next, modseq)
+}
+
+/// With mod-sequences where the connection uses them.
+fn examined(capabilities: Capabilities) -> Examine {
+    if capabilities.condstore || capabilities.qresync {
+        Examine::CondStore
+    } else {
+        Examine::Plain
+    }
+}
+
 /// Syncs one account. Keeps its connection between passes, as long as that works.
 ///
 /// [`sync`](Self::sync) can be dropped at any point. What has begun to be written is still
@@ -62,6 +89,10 @@ pub struct Syncer {
     password: Secret,
     tls: Arc<ClientConfig>,
     connection: Option<Connection>,
+    /// `INBOX` as the last pass found it, if that pass synced it.
+    inbox: Option<Seen>,
+    /// See [`Syncer::login_refused`].
+    refused: bool,
 }
 
 enum Failure {
@@ -125,24 +156,99 @@ impl Syncer {
             password,
             tls,
             connection: None,
+            inbox: None,
+            refused: false,
         }
     }
 
     /// A full pass: every folder, `INBOX` first. Records in the store when it succeeded, or why
     /// it did not.
     pub async fn sync(&mut self) -> Report {
+        self.run(false).await
+    }
+
+    /// A pass over `INBOX` only. Records why it failed; success says nothing about the account.
+    pub async fn sync_inbox(&mut self) -> Report {
+        self.run(true).await
+    }
+
+    /// Whether the last pass synced `INBOX`, so that [`idle`](Self::idle) has something to wait
+    /// for.
+    pub fn inbox_synced(&self) -> bool {
+        self.inbox.is_some()
+    }
+
+    /// Whether the server refused the login of the last pass: only someone asking may try again.
+    pub fn login_refused(&self) -> bool {
+        self.refused
+    }
+
+    /// Waits for `INBOX` to change, for at most `most` or until `stop` completes: with `IDLE`
+    /// where the server can, and else without hearing of it. `true` if it changed, which may
+    /// have been since its last sync.
+    ///
+    /// After an error the connection is gone. It is also an error if the last pass left none:
+    /// only a pass logs in, and records why it could not.
+    pub async fn idle(
+        &mut self,
+        most: Duration,
+        stop: impl Future<Output = ()>,
+    ) -> Result<bool, imap::Error> {
+        let end = Instant::now() + most;
+        let Some(mut connection) = self.connection.take() else {
+            let lost = "the last sync lost the connection";
+            return Err(imap::Error::Failed(lost.into()));
+        };
+        let mut stop = std::pin::pin!(stop);
+        let mut stopped = false;
+        if connection.can_idle() {
+            let how = examined(connection.capabilities);
+            let selected = connection.examine("INBOX", how).await?;
+            // What arrived during the pass is not reported again.
+            if self.inbox != Some(seen(&selected)) {
+                self.connection = Some(connection);
+                return Ok(true);
+            }
+            let wake = async {
+                stop.as_mut().await;
+                stopped = true;
+            };
+            match connection.idle(most, wake).await {
+                // Offered and then refused: as if it was not offered.
+                Err(imap::Error::Refused(_)) => {}
+                changed => {
+                    let changed = changed?;
+                    self.connection = Some(connection);
+                    return Ok(changed);
+                }
+            }
+        }
+        self.connection = Some(connection);
+        if !stopped {
+            tokio::select! {
+                () = stop => {}
+                () = sleep_until(end) => {}
+            }
+        }
+        Ok(false)
+    }
+
+    async fn run(&mut self, only_inbox: bool) -> Report {
         let mut report = Report::default();
-        if let Err(failure) = self.pass(&mut report).await {
+        if let Err(failure) = self.pass(only_inbox, &mut report).await {
             report.errors.push(failure.to_string());
         }
         let error = match &report.errors[..] {
             [] => None,
             [one] => Some(one.clone()),
+            // The refusal that ended the pass says why nothing happens now.
+            [.., last] if self.refused => Some(last.clone()),
             [first, rest @ ..] => Some(format!("{first} (and {} more)", rest.len())),
         };
         let account = self.account;
         let recorded = self
             .store(move |store| match error {
+                None if only_inbox => Ok(()),
                 None => {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
                     store.set_synced(account, now.as_secs().try_into()?)
@@ -163,10 +269,11 @@ impl Syncer {
         with_store(&self.store, work).await
     }
 
-    async fn connect(&self) -> Result<Connection, imap::Error> {
+    async fn connect(&mut self) -> Result<Connection, imap::Error> {
         let tls = self.tls.clone();
-        let mut connection =
-            Connection::connect(&self.login, &self.password, tls, self.timeout).await?;
+        let mut connection = Connection::connect(&self.login, &self.password, tls, self.timeout)
+            .await
+            .inspect_err(|err| self.refused = matches!(err, imap::Error::Refused(_)))?;
         let offered = connection.capabilities;
         let mut qresync = offered.qresync && self.allowed.qresync;
         if qresync {
@@ -195,7 +302,8 @@ impl Syncer {
         Ok((connection, folders))
     }
 
-    async fn pass(&mut self, report: &mut Report) -> Result<(), Failure> {
+    async fn pass(&mut self, only_inbox: bool, report: &mut Report) -> Result<(), Failure> {
+        (self.inbox, self.refused) = (None, false);
         let (connection, listed) = self.list().await?;
         let has_inbox = listed.iter().any(|folder| folder.name == "INBOX");
         // The folders to sync, and then those that may be gone.
@@ -205,7 +313,9 @@ impl Syncer {
             .map(|folder| (folder.name.clone(), true))
             .collect();
         folders.sort_by_key(|(name, _)| name != "INBOX");
-        if has_inbox {
+        if only_inbox {
+            folders.retain(|(name, _)| name == "INBOX");
+        } else if has_inbox {
             let account = self.account;
             let known = self.store(move |store| store.folders(account)).await?;
             let listed: BTreeSet<&str> = folders.iter().map(|(name, _)| name.as_str()).collect();
@@ -230,12 +340,16 @@ impl Syncer {
                 };
                 let mut rejected = false;
                 let done = if listed {
-                    self.folder(&mut live, &name, report, &mut rejected).await
+                    let done = self.folder(&mut live, &name, report, &mut rejected).await;
+                    done.map(Some)
                 } else {
-                    self.remove_if_gone(&mut live, &name).await
+                    self.remove_if_gone(&mut live, &name).await.map(|()| None)
                 };
                 match done {
-                    Ok(()) => {
+                    Ok(found) => {
+                        if name == "INBOX" {
+                            self.inbox = found;
+                        }
                         report.folders += usize::from(listed);
                         connection = Some(live);
                     }
@@ -260,6 +374,10 @@ impl Syncer {
             }
         }
         self.connection = connection;
+        // The last folder broke it, and `INBOX` needs one to be waited on.
+        if self.connection.is_none() && self.inbox.is_some() {
+            self.connection = Some(self.connect().await?);
+        }
         Ok(())
     }
 
@@ -286,14 +404,10 @@ impl Syncer {
         name: &str,
         report: &mut Report,
         rejected: &mut bool,
-    ) -> Result<(), Failure> {
-        let Capabilities { condstore, qresync } = connection.capabilities;
-        let how = if condstore || qresync {
-            Examine::CondStore
-        } else {
-            Examine::Plain
-        };
+    ) -> Result<Seen, Failure> {
+        let how = examined(connection.capabilities);
         let selected = connection.examine(name, how).await?;
+        let found = seen(&selected);
         let uidvalidity = selected.uid_validity;
         let exists = selected.exists as usize;
         // One that cannot be stored counts as none.
@@ -353,7 +467,7 @@ impl Syncer {
         self.commit(&mut download).await?;
         self.store(move |store| store.switch_generation(id, uidvalidity))
             .await?;
-        done
+        done.map(|()| found)
     }
 
     async fn bodies(

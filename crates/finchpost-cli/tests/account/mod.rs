@@ -77,10 +77,8 @@ fn an_account_whose_login_fails_is_not_saved() {
     assert_eq!(status(&dir), Value::Null);
 }
 
-/// As after a daemon restart with the memory keychain, or a keychain entry that was removed.
-#[test]
-fn an_account_without_a_password_shows_why_it_cannot_sync() {
-    let (_tmp, dir) = data_dir();
+/// An account in the store whose password no daemon has.
+fn seed_without_password(dir: &Path) {
     let login = Login {
         address: ANN.into(),
         host: "127.0.0.1".into(),
@@ -88,9 +86,31 @@ fn an_account_without_a_password_shows_why_it_cannot_sync() {
         user: ANN.into(),
         security: "plain".into(),
     };
-    Store::open(&dir).unwrap().save_account(&login).unwrap();
+    Store::open(dir).unwrap().save_account(&login).unwrap();
+}
 
-    assert_eq!(status(&dir)["last_error"], Value::Null);
+/// Asks for `status` until it shows this, without asking for a sync.
+fn status_when(dir: &Path, there: impl Fn(&Value) -> bool) -> Value {
+    let end = Instant::now() + DEADLINE;
+    loop {
+        let account = status(dir);
+        if there(&account) {
+            return account;
+        }
+        assert!(Instant::now() < end, "status never got there: {account}");
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// As after a daemon restart with the memory keychain, or a keychain entry that was removed.
+/// The daemon tries at launch.
+#[test]
+fn an_account_without_a_password_shows_why_it_cannot_sync() {
+    let (_tmp, dir) = data_dir();
+    seed_without_password(&dir);
+    let _daemon = start(&dir);
+
+    status_when(&dir, |account| account["last_error"].is_string());
     let error = failure(&run(&dir, &["sync"]));
     assert!(error.contains("no password"), "{error}");
     let shown = stdout(&run(&dir, &["status"]));
@@ -99,6 +119,59 @@ fn an_account_without_a_password_shows_why_it_cannot_sync() {
         shown.contains("last error: no password in the keychain"),
         "{shown}"
     );
+}
+
+#[test]
+fn a_daemon_whose_sync_fails_still_exits_when_unused() {
+    let (_tmp, dir) = data_dir();
+    seed_without_password(&dir);
+    let mut daemon = spawn_with_idle(&dir, "300");
+    let (code, err) = wait_exit(&mut daemon);
+    assert_eq!(code, Some(0), "{err}");
+    let account = &Store::open(&dir).unwrap().accounts().unwrap()[0];
+    assert!(account.last_error.is_some(), "no sync at launch");
+}
+
+/// Adding the account starts the task: it syncs, and then waits in `IDLE`.
+#[test]
+fn new_mail_arrives_by_itself_and_an_idling_daemon_retires() {
+    let Some(server) = common::server("FINCHPOST_TEST_IMAP") else {
+        return;
+    };
+    let user = common::user("idle");
+    let mut other = common::Client::login(server, &user);
+    let mail = |subject| format!("From: a@example.org\r\nSubject: {subject}\r\n\r\nHello.\r\n");
+    other.append("INBOX", "", mail("one").as_bytes());
+    let (_tmp, dir) = data_dir();
+    let mut daemon = start(&dir);
+
+    stdout(&add(&dir, &user, server, PASSWORD));
+    status_when(&dir, |account| {
+        account["last_sync"].is_i64() && account["messages"] == 1
+    });
+    // Long enough to be in `IDLE`, so that it is what brings the next one.
+    sleep(Duration::from_millis(500));
+    other.append("INBOX", "", mail("two").as_bytes());
+    status_when(&dir, |account| account["messages"] == 2);
+
+    retire(&dir).close();
+    let (code, err) = wait_exit(&mut daemon);
+    assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn a_daemon_that_idles_still_exits_when_unused() {
+    let Some(server) = common::server("FINCHPOST_TEST_IMAP") else {
+        return;
+    };
+    let (_tmp, dir) = data_dir();
+    // Long enough for the client below to come before the daemon leaves.
+    let mut daemon = spawn_with_idle(&dir, "3000");
+    stdout(&add(&dir, &common::user("unused"), server, PASSWORD));
+    let (code, err) = wait_exit(&mut daemon);
+    assert_eq!(code, Some(0), "{err}");
+    let account = &Store::open(&dir).unwrap().accounts().unwrap()[0];
+    assert!(account.last_sync.is_some(), "no sync after `account add`");
 }
 
 #[test]
@@ -120,10 +193,9 @@ fn an_account_is_added_synced_and_found_again_after_a_restart() {
     let account = status(&dir);
     assert_eq!(account["address"], user);
     assert_eq!(account["user"], user);
-    assert_eq!(account["last_sync"], Value::Null);
 
+    // The pass that `account add` started may have fetched them already.
     let synced = json_of(&dir, "sync");
-    assert_eq!(synced["downloaded"], 3, "{synced}");
     assert!(synced["folders"].as_u64().unwrap() >= 1, "{synced}");
     let account = status(&dir);
     for (count, expected) in [("messages", 3), ("pending", 0), ("skipped", 0)] {
