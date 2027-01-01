@@ -13,7 +13,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use finchpost_proto::Secret;
+use finchpost_proto::{Secret, text};
 use io_imap::client::{ImapClientAsync, ImapClientError};
 use io_imap::codec::CommandCodec;
 use io_imap::codec::fragmentizer::Fragmentizer;
@@ -95,14 +95,7 @@ impl From<ImapClientError> for Error {
 
 /// Server text can hold anything: keeps what is safe to print and store.
 fn clean(text: impl Display) -> String {
-    text.to_string()
-        .chars()
-        .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .take(500)
-        .collect()
+    text::line(&text.to_string()).chars().take(500).collect()
 }
 
 /// A server can echo the login command back in its answer: takes the password out of `text`,

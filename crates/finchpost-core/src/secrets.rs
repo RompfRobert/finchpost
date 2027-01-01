@@ -1,4 +1,4 @@
-//! Passwords in the OS keychain, one per account address.
+//! Passwords in the OS keychain, each under a name that the caller gives.
 //!
 //! The calls block, and may wait for the user to unlock the keychain: run them in
 //! `spawn_blocking`.
@@ -39,42 +39,40 @@ impl Keychain {
         }
     }
 
-    pub fn set(&self, address: &str, password: &Secret) -> Result<()> {
+    pub fn set(&self, name: &str, password: &Secret) -> Result<()> {
         match self {
-            Self::Os => entry(address)?
-                .set_password(password.expose())
-                .map_err(hidden),
+            Self::Os => entry(name)?.set_password(password.expose()).map_err(hidden),
             #[cfg(debug_assertions)]
             Self::Memory(map) => {
-                lock(map).insert(address.to_owned(), password.expose().to_owned());
+                lock(map).insert(name.to_owned(), password.expose().to_owned());
                 Ok(())
             }
         }
     }
 
-    /// `None` if there is no password for this address.
-    pub fn get(&self, address: &str) -> Result<Option<Secret>> {
+    /// `None` if there is no password under this name.
+    pub fn get(&self, name: &str) -> Result<Option<Secret>> {
         match self {
-            Self::Os => match entry(address)?.get_password() {
+            Self::Os => match entry(name)?.get_password() {
                 Ok(password) => Ok(Some(Secret::new(password))),
                 Err(Error::NoEntry) => Ok(None),
                 Err(err) => Err(hidden(err)),
             },
             #[cfg(debug_assertions)]
-            Self::Memory(map) => Ok(lock(map).get(address).cloned().map(Secret::new)),
+            Self::Memory(map) => Ok(lock(map).get(name).cloned().map(Secret::new)),
         }
     }
 
     /// Succeeds if there is none.
-    pub fn delete(&self, address: &str) -> Result<()> {
+    pub fn delete(&self, name: &str) -> Result<()> {
         match self {
-            Self::Os => match entry(address)?.delete_credential() {
+            Self::Os => match entry(name)?.delete_credential() {
                 Ok(()) | Err(Error::NoEntry) => Ok(()),
                 Err(err) => Err(hidden(err)),
             },
             #[cfg(debug_assertions)]
             Self::Memory(map) => {
-                lock(map).remove(address);
+                lock(map).remove(name);
                 Ok(())
             }
         }
@@ -89,12 +87,12 @@ fn lock(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn entry(address: &str) -> Result<Entry> {
+fn entry(name: &str) -> Result<Entry> {
     // `Entry::new` only says that there is no store, not why.
     if let Err(err) = Entry::store_status() {
         return Err(anyhow!("the OS keychain is not available: {err}"));
     }
-    Entry::new(SERVICE, address).map_err(hidden)
+    Entry::new(SERVICE, name).map_err(hidden)
 }
 
 /// Only the message: some `keyring` errors hold the password's bytes, which `Debug` would print.

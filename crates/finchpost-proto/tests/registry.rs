@@ -36,7 +36,15 @@ fn code(method: &str, params: Value) -> Option<i64> {
 #[test]
 fn ping_metadata() {
     assert_eq!(Ping::META, PING);
-    assert_eq!(AnyAction::ALL, [PING]);
+    assert_eq!(
+        AnyAction::ALL.map(|meta| meta.name),
+        ["ping", "account_add", "sync", "status"]
+    );
+    assert_eq!(AnyAction::ALL[0], PING);
+    let [_, add, ..] = AnyAction::ALL;
+    assert_eq!((add.tier, add.secret), (Tier::Admin, Some("password")));
+    // A new action changes the wire format.
+    assert_eq!(finchpost_proto::PROTOCOL, 2);
 }
 
 #[test]
@@ -251,4 +259,31 @@ mod beside_a_result_alias {
     type Result<T> = std::result::Result<T, ()>;
 
     actions! { pub enum Registry { Ping } }
+}
+
+#[test]
+fn account_add_takes_its_password_from_no_argument() {
+    let parse = |args: &[&str]| {
+        #[derive(Parser)]
+        struct Real {
+            #[command(subcommand)]
+            action: AnyAction,
+        }
+        Real::try_parse_from(["x", "account", "add"].iter().chain(args)).map(|cli| cli.action)
+    };
+    let action = parse(&["ann@example.org", "--host", "imap.example.org"]).unwrap();
+    assert_eq!(
+        action.request().unwrap().1,
+        json!({
+            "address": "ann@example.org", "host": "imap.example.org", "port": 993,
+            "user": null, "security": "tls", "password": ""
+        })
+    );
+    for bad in [
+        &["ann@example.org"][..],
+        &["ann@example.org", "--host", "h", "--security", "none"],
+        &["ann@example.org", "--host", "h", "--password", "hunter2"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
 }

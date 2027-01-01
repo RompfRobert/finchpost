@@ -8,7 +8,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::rpc;
+use crate::{rpc, text};
 
 /// Implements [`trait@Action`] for a struct. Its doc comment is the help text (first paragraph).
 ///
@@ -502,6 +502,208 @@ impl fmt::Display for Pong {
     }
 }
 
+/// Add the mail account, or change how to log in to it.
+#[derive(Action, clap::Args, Serialize, Deserialize)]
+#[action(name = "account_add", tier = "admin", output = AccountAdded)]
+pub struct AccountAdd {
+    /// The mail address
+    pub address: String,
+    /// The IMAP server
+    #[arg(long)]
+    pub host: String,
+    /// The IMAP port
+    #[arg(long, default_value_t = 993)]
+    pub port: u16,
+    /// The login name, if it is not the address
+    #[arg(long)]
+    pub user: Option<String>,
+    /// How to encrypt the connection; plain only reaches this computer
+    #[arg(long, default_value = "tls", value_parser = ["tls", "starttls", "plain"])]
+    pub security: String,
+    #[action(secret)]
+    #[arg(skip)]
+    pub password: Secret,
+}
+
+/// Result of [`AccountAdd`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AccountAdded {
+    pub address: String,
+    /// The account was there already.
+    pub updated: bool,
+}
+
+impl fmt::Display for AccountAdded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let address = text::line(&self.address);
+        if self.updated {
+            write!(f, "account {address} updated")
+        } else {
+            write!(
+                f,
+                "account {address} added, run `finchpost sync` to download its mail"
+            )
+        }
+    }
+}
+
+/// Download new mail and wait until that is done.
+#[derive(Action, clap::Args, Serialize, Deserialize)]
+#[action(name = "sync", tier = "read", output = Synced)]
+pub struct SyncMail {}
+
+/// Result of [`SyncMail`]. A sync with errors is a failed action instead.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Synced {
+    pub folders: usize,
+    /// Messages downloaded, counting each folder they are in.
+    pub downloaded: usize,
+}
+
+impl fmt::Display for Synced {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Synced {
+            folders,
+            downloaded,
+        } = self;
+        write!(f, "synced {folders} folders, {downloaded} new messages")
+    }
+}
+
+/// Show the account, its mail and how the last sync went.
+#[derive(Action, clap::Args, Serialize, Deserialize)]
+#[action(name = "status", tier = "read", output = Status)]
+pub struct GetStatus {}
+
+/// Result of [`GetStatus`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Status {
+    /// `None` before `account add`.
+    pub account: Option<AccountStatus>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AccountStatus {
+    pub address: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub security: String,
+    /// Messages that a folder lists, each counted once.
+    pub messages: u32,
+    /// Listed by the server and not downloaded yet, counting each folder.
+    pub pending: u32,
+    /// Given up on, counting each folder.
+    pub skipped: u32,
+    /// Unix seconds of the last sync without errors.
+    pub last_sync: Option<i64>,
+    /// Why the latest sync failed, if it did.
+    pub last_error: Option<String>,
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(account) = &self.account else {
+            return f.write_str(
+                "no account yet, add one with `finchpost account add <address> --host <host>`",
+            );
+        };
+        writeln!(f, "account: {}", text::line(&account.address))?;
+        writeln!(
+            f,
+            "server: {} at {}:{} ({})",
+            text::line(&account.user),
+            text::line(&account.host),
+            account.port,
+            text::line(&account.security)
+        )?;
+        writeln!(f, "messages: {}", account.messages)?;
+        writeln!(f, "pending: {}", account.pending)?;
+        writeln!(f, "skipped: {}", account.skipped)?;
+        let synced = account
+            .last_sync
+            .and_then(|at| chrono::DateTime::from_timestamp(at, 0));
+        match synced {
+            Some(at) => {
+                let at = at.with_timezone(&chrono::Local);
+                write!(f, "last sync: {}", at.format("%Y-%m-%d %H:%M"))?;
+            }
+            None => f.write_str("last sync: never")?,
+        }
+        if let Some(error) = &account.last_error {
+            write!(f, "\nlast error: {}", text::line(error))?;
+        }
+        Ok(())
+    }
+}
+
 crate::actions! {
-    pub enum AnyAction { Ping }
+    pub enum AnyAction { Ping, AccountAdd, SyncMail, GetStatus }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOSTILE: &str = "x\u{1b}]0;title\u{7}\r\ny\u{202e}";
+    const CLEAN: &str = "x]0;titley";
+
+    fn status(last_sync: Option<i64>, last_error: Option<&str>) -> Status {
+        Status {
+            account: Some(AccountStatus {
+                address: HOSTILE.into(),
+                host: HOSTILE.into(),
+                port: 993,
+                user: HOSTILE.into(),
+                security: "tls".into(),
+                messages: 3,
+                pending: 2,
+                skipped: 1,
+                last_sync,
+                last_error: last_error.map(Into::into),
+            }),
+        }
+    }
+
+    #[test]
+    fn server_text_is_safe_to_print_and_exact_as_json() {
+        let shown = status(Some(0), Some(HOSTILE)).to_string();
+        assert!(
+            !shown.replace('\n', "").chars().any(char::is_control),
+            "{shown:?}"
+        );
+        assert!(!shown.contains('\u{202e}'), "{shown:?}");
+        assert_eq!(shown.matches(CLEAN).count(), 4, "{shown:?}");
+        let json = serde_json::to_value(status(None, Some(HOSTILE))).unwrap();
+        assert_eq!(json["account"]["last_error"], HOSTILE);
+
+        let added = AccountAdded {
+            address: HOSTILE.into(),
+            updated: false,
+        };
+        assert!(added.to_string().contains(CLEAN), "{added}");
+    }
+
+    #[test]
+    fn status_without_an_account_says_how_to_add_one() {
+        let none = Status { account: None };
+        assert!(none.to_string().contains("finchpost account add"), "{none}");
+    }
+
+    #[test]
+    fn status_shows_counts_and_when() {
+        let shown = status(None, None).to_string();
+        for line in [
+            "messages: 3",
+            "pending: 2",
+            "skipped: 1",
+            "last sync: never",
+        ] {
+            assert!(shown.contains(line), "{line:?} in {shown}");
+        }
+        assert!(!shown.contains("last error"), "{shown}");
+        // The year, whatever the local time zone is.
+        let shown = status(Some(1_800_000_000), None).to_string();
+        assert!(shown.contains("last sync: 2027-01-"), "{shown}");
+    }
 }

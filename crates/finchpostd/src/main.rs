@@ -15,12 +15,17 @@ use std::future::Future;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
+use finchpost_core::engine::{Busy, Engine};
 use finchpost_proto::rpc::{self, HelloReply, Request, Response, Version};
 use finchpost_proto::transport::{self, Listener};
-use finchpost_proto::{Action, AnyAction, EXIT_ALREADY_RUNNING, PROTOCOL, Ping, Pong, paths};
+use finchpost_proto::{
+    AccountAdd, AccountAdded, Action, AnyAction, EXIT_ALREADY_RUNNING, GetStatus, PROTOCOL, Ping,
+    Pong, Status, SyncMail, Synced, paths, text,
+};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::watch;
@@ -52,16 +57,24 @@ struct State {
 #[derive(Clone)]
 struct Daemon {
     state: watch::Sender<State>,
+    engine: Arc<Engine>,
 }
 
 impl Daemon {
-    /// For background work, such as a sync, that runs whether or not a client waits for it.
-    /// Move the guard into the task. Requests need none: their connection is counted.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no background work yet"))]
-    fn busy(&self) -> Count {
-        self.state.send_modify(|state| state.busy += 1);
-        Count(self.state.clone(), |state| state.busy -= 1)
+    /// Opens the store in `dir`. Blocks.
+    fn new(dir: &Path, state: watch::Sender<State>) -> anyhow::Result<Daemon> {
+        let counted = state.clone();
+        let hook: Busy = Arc::new(move || Box::new(busy(&counted)));
+        let engine = Arc::new(Engine::open(dir, hook)?);
+        Ok(Daemon { state, engine })
     }
+}
+
+/// For background work, such as a sync, that runs whether or not a client waits for it. Keep the
+/// guard as long as the work runs. Requests need none: their connection is counted.
+fn busy(state: &watch::Sender<State>) -> Count {
+    state.send_modify(|state| state.busy += 1);
+    Count(state.clone(), |state| state.busy -= 1)
 }
 
 fn main() -> ExitCode {
@@ -89,13 +102,15 @@ fn run() -> anyhow::Result<ExitCode> {
         log(format_args!("already running for {}", dir.display()));
         return Ok(ExitCode::from(EXIT_ALREADY_RUNNING));
     };
+    // Before there is a runtime to hold up.
+    let (state, changes) = watch::channel(State::default());
+    let daemon = Daemon::new(&dir, state)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     let served = runtime.block_on(async {
         let listener = Listener::bind(&dir)?;
-        let (state, changes) = watch::channel(State::default());
-        let mut accepting = tokio::spawn(accept(listener, Daemon { state }));
+        let mut accepting = tokio::spawn(accept(listener, daemon));
         tokio::select! {
             // It only ends by panicking: fail, do not stay around unreachable.
             ended = &mut accepting => {
@@ -376,6 +391,9 @@ async fn handle(daemon: Daemon, request: Request) -> Response {
     // No wildcard arm: an action without a handler must not compile.
     match AnyAction::decode(&request.method, request.params) {
         Ok(AnyAction::Ping(action)) => respond(id, daemon, action, ping).await,
+        Ok(AnyAction::AccountAdd(action)) => respond(id, daemon, action, account_add).await,
+        Ok(AnyAction::SyncMail(action)) => respond(id, daemon, action, sync).await,
+        Ok(AnyAction::GetStatus(action)) => respond(id, daemon, action, status).await,
         Err((code, message)) => Response::error(id, code, message),
     }
 }
@@ -392,7 +410,8 @@ where
 {
     match handler(daemon, action).await {
         Ok(output) => Response::result(id, output),
-        Err(e) => Response::error(id, rpc::ACTION_FAILED, format!("{e:#}")),
+        // It can hold what a mail server sent, and goes to a terminal.
+        Err(e) => Response::error(id, rpc::ACTION_FAILED, text::line(&format!("{e:#}"))),
     }
 }
 
@@ -404,12 +423,25 @@ async fn ping(_: Daemon, Ping {}: Ping) -> anyhow::Result<Pong> {
     })
 }
 
+async fn account_add(daemon: Daemon, add: AccountAdd) -> anyhow::Result<AccountAdded> {
+    daemon.engine.account_add(add).await
+}
+
+async fn sync(daemon: Daemon, SyncMail {}: SyncMail) -> anyhow::Result<Synced> {
+    daemon.engine.sync().await
+}
+
+async fn status(daemon: Daemon, GetStatus {}: GetStatus) -> anyhow::Result<Status> {
+    daemon.engine.status().await
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::Future;
     use std::sync::Arc;
 
     use finchpost_proto::rpc::RpcError;
+    use tempfile::TempDir;
     use tokio::io::{AsyncWriteExt, DuplexStream};
     use tokio::sync::Notify;
 
@@ -444,6 +476,12 @@ mod tests {
                             })
                             .await
                         }
+                        "hostile" => {
+                            respond(id, daemon, Ping {}, |_, _| async {
+                                Err(anyhow::anyhow!("a\u{1b}[2Jb\r\nc\u{202e}"))
+                            })
+                            .await
+                        }
                         "huge" => Response::result(id, "a".repeat(rpc::MAX_REPLY)),
                         "wait" => {
                             fake.release.notified().await;
@@ -451,7 +489,7 @@ mod tests {
                             Response::result(id, "waited")
                         }
                         "panic" => {
-                            let _busy = daemon.busy();
+                            let _busy = busy(&daemon.state);
                             panic!("a handler panicked, as the test asked")
                         }
                         _ => handle(daemon, request).await,
@@ -461,9 +499,12 @@ mod tests {
         }
     }
 
-    fn daemon() -> (Daemon, watch::Receiver<State>) {
+    /// With a store of its own. No test here runs an account action, so none reaches a keychain.
+    fn daemon() -> (Daemon, watch::Receiver<State>, TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
         let (state, changes) = watch::channel(State::default());
-        (Daemon { state }, changes)
+        let daemon = Daemon::new(&tmp.path().join("data"), state).unwrap();
+        (daemon, changes, tmp)
     }
 
     struct Peer(BufReader<DuplexStream>);
@@ -519,7 +560,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_handler_error_is_a_reply_and_the_connection_stays() {
-        let (daemon, _changes) = daemon();
+        let (daemon, _changes, _tmp) = daemon();
         let mut peer = Peer::greeted(&daemon, &Fake::default()).await;
         let error = peer.call(1, "fail").await.unwrap_err();
         assert_eq!(error.code, rpc::ACTION_FAILED);
@@ -530,9 +571,18 @@ mod tests {
         );
     }
 
+    /// A handler error can hold what a server sent.
+    #[tokio::test]
+    async fn a_handler_error_has_no_control_characters() {
+        let (daemon, _changes, _tmp) = daemon();
+        let mut peer = Peer::greeted(&daemon, &Fake::default()).await;
+        let error = peer.call(1, "hostile").await.unwrap_err();
+        assert_eq!(error.message, "a[2Jbc");
+    }
+
     #[tokio::test]
     async fn a_reply_over_the_cap_is_an_error_and_the_connection_stays() {
-        let (daemon, _changes) = daemon();
+        let (daemon, _changes, _tmp) = daemon();
         let mut peer = Peer::greeted(&daemon, &Fake::default()).await;
         let error = peer.call(1, "huge").await.unwrap_err();
         assert_eq!(error.code, rpc::ACTION_FAILED);
@@ -542,7 +592,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_slow_request_does_not_stop_others() {
-        let (daemon, _changes) = daemon();
+        let (daemon, _changes, _tmp) = daemon();
         let fake = Fake::default();
         let mut slow = Peer::greeted(&daemon, &fake).await;
         slow.send(&Request::new(1, "wait", Value::Null)).await;
@@ -554,7 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_sent_before_the_previous_reply_is_answered_after_it() {
-        let (daemon, _changes) = daemon();
+        let (daemon, _changes, _tmp) = daemon();
         let fake = Fake::default();
         let mut peer = Peer::greeted(&daemon, &fake).await;
         peer.send(&Request::new(1, "wait", Value::Null)).await;
@@ -566,7 +616,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_running_request_is_not_retired_away() {
-        let (daemon, _changes) = daemon();
+        let (daemon, _changes, _tmp) = daemon();
         let fake = Fake::default();
         let mut peer = Peer::greeted(&daemon, &fake).await;
         peer.send(&Request::new(1, "wait", Value::Null)).await;
@@ -580,7 +630,7 @@ mod tests {
     /// Retirement looks at `greeted`: a client that has left must not stand in its way.
     #[tokio::test]
     async fn a_client_that_leaves_lets_go_of_greeted_while_the_work_goes_on() {
-        let (daemon, mut changes) = daemon();
+        let (daemon, mut changes, _tmp) = daemon();
         let fake = Fake::default();
         let mut peer = Peer::greeted(&daemon, &fake).await;
         peer.send(&Request::new(1, "wait", Value::Null)).await;
@@ -595,7 +645,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_client_that_only_stops_sending_still_gets_its_reply() {
-        let (daemon, mut changes) = daemon();
+        let (daemon, mut changes, _tmp) = daemon();
         let fake = Fake::default();
         let mut peer = Peer::greeted(&daemon, &fake).await;
         peer.send(&Request::new(1, "wait", Value::Null)).await;
@@ -608,7 +658,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_panicking_handler_ends_its_connection_and_releases_the_counts() {
-        let (daemon, mut changes) = daemon();
+        let (daemon, mut changes, _tmp) = daemon();
         let mut peer = Peer::greeted(&daemon, &Fake::default()).await;
         peer.send(&Request::new(1, "panic", Value::Null)).await;
         let read = rpc::read_line(&mut peer.0, rpc::MAX_REPLY);
@@ -618,15 +668,15 @@ mod tests {
 
     #[tokio::test]
     async fn busy_work_prevents_the_idle_exit_but_not_retirement() {
-        let (daemon, changes) = daemon();
+        let (daemon, changes, _tmp) = daemon();
         let idle = Duration::from_millis(20);
-        let busy = daemon.busy();
+        let guard = busy(&daemon.state);
         let mut end = std::pin::pin!(lifetime(changes.clone(), idle));
         assert!(timeout(idle * 10, &mut end).await.is_err());
-        drop(busy);
+        drop(guard);
         timeout(DEADLINE, &mut end).await.unwrap().unwrap();
 
-        let _busy = daemon.busy();
+        let _busy = busy(&daemon.state);
         let mut newer = Peer::connect(&daemon, &Fake::default());
         let refusal = newer.hello(PROTOCOL + 1).await.unwrap_err();
         assert_eq!(refusal.code, rpc::RETIRING);

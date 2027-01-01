@@ -1,0 +1,230 @@
+//! `account add`, `sync` and `status`. Those that need an IMAP server use the Dovecot of
+//! `tests/dovecot/up.sh` and are skipped without it.
+
+use std::io::Write;
+use std::net::{SocketAddr, TcpListener};
+
+use finchpost_core::store::{Login, Store};
+
+use super::common::{self, PASSWORD};
+use super::*;
+
+const ANN: &str = "ann@example.org";
+
+/// `finchpost <args>`.
+fn run(dir: &Path, args: &[&str]) -> Output {
+    output(command(env!("CARGO_BIN_EXE_finchpost"), dir).args(args))
+}
+
+/// `finchpost account add`, with the password piped in.
+fn add(dir: &Path, address: &str, server: SocketAddr, password: &str) -> Output {
+    let (host, port) = (server.ip().to_string(), server.port().to_string());
+    let mut child = spawn_locked(
+        command(env!("CARGO_BIN_EXE_finchpost"), dir)
+            .args(["account", "add", address, "--host", &host])
+            .args(["--port", &port, "--security", "plain"])
+            .stdin(Stdio::piped()),
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(format!("{password}\n").as_bytes()).unwrap();
+    drop(stdin);
+    finish(child)
+}
+
+fn stdout(out: &Output) -> String {
+    assert!(out.status.success(), "{}", stderr(out));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// What the failed command said.
+fn failure(out: &Output) -> String {
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(out));
+    assert!(out.stdout.is_empty());
+    stderr(out)
+}
+
+fn json_of(dir: &Path, action: &str) -> Value {
+    serde_json::from_str(&stdout(&run(dir, &[action, "--json"]))).unwrap()
+}
+
+fn status(dir: &Path) -> Value {
+    json_of(dir, "status")["account"].take()
+}
+
+/// A port that nothing listens on.
+fn closed_port() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+#[test]
+fn without_an_account_status_says_how_to_add_one() {
+    let (_tmp, dir) = data_dir();
+    assert!(stdout(&run(&dir, &["status"])).contains("finchpost account add"));
+    assert_eq!(json_of(&dir, "status"), json!({ "account": null }));
+    let error = failure(&run(&dir, &["sync"]));
+    assert!(error.contains("finchpost account add"), "{error}");
+}
+
+#[test]
+fn an_account_whose_login_fails_is_not_saved() {
+    let (_tmp, dir) = data_dir();
+    let error = failure(&add(&dir, ANN, closed_port(), "hunter2"));
+    assert!(error.contains("cannot log in"), "{error}");
+    assert!(!error.contains("hunter2"), "{error}");
+    assert_eq!(status(&dir), Value::Null);
+}
+
+/// As after a daemon restart with the memory keychain, or a keychain entry that was removed.
+#[test]
+fn an_account_without_a_password_shows_why_it_cannot_sync() {
+    let (_tmp, dir) = data_dir();
+    let login = Login {
+        address: ANN.into(),
+        host: "127.0.0.1".into(),
+        port: closed_port().port(),
+        user: ANN.into(),
+        security: "plain".into(),
+    };
+    Store::open(&dir).unwrap().save_account(&login).unwrap();
+
+    assert_eq!(status(&dir)["last_error"], Value::Null);
+    let error = failure(&run(&dir, &["sync"]));
+    assert!(error.contains("no password"), "{error}");
+    let shown = stdout(&run(&dir, &["status"]));
+    assert!(shown.contains("last sync: never"), "{shown}");
+    assert!(
+        shown.contains("last error: no password in the keychain"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn an_account_is_added_synced_and_found_again_after_a_restart() {
+    let Some(server) = common::server("FINCHPOST_TEST_IMAP") else {
+        return;
+    };
+    let user = common::user("account");
+    let mut other = common::Client::login(server, &user);
+    for subject in ["one", "two", "three"] {
+        let mail = format!("From: a@example.org\r\nSubject: {subject}\r\n\r\nHello.\r\n");
+        other.append("INBOX", "", mail.as_bytes());
+    }
+    let (_tmp, dir) = data_dir();
+    let daemon = start(&dir);
+
+    let added = stdout(&add(&dir, &user, server, PASSWORD));
+    assert!(added.contains("added"), "{added}");
+    let account = status(&dir);
+    assert_eq!(account["address"], user);
+    assert_eq!(account["user"], user);
+    assert_eq!(account["last_sync"], Value::Null);
+
+    let synced = json_of(&dir, "sync");
+    assert_eq!(synced["downloaded"], 3, "{synced}");
+    assert!(synced["folders"].as_u64().unwrap() >= 1, "{synced}");
+    let account = status(&dir);
+    for (count, expected) in [("messages", 3), ("pending", 0), ("skipped", 0)] {
+        assert_eq!(account[count], expected, "{account}");
+    }
+    assert!(account["last_sync"].is_i64(), "{account}");
+    assert_eq!(account["last_error"], Value::Null);
+    assert!(stdout(&run(&dir, &["sync"])).contains("0 new messages"));
+
+    // A wrong password changes nothing.
+    let error = failure(&add(&dir, &user, server, "not-the-password"));
+    assert!(error.contains("cannot log in"), "{error}");
+    assert!(!error.contains("not-the-password"), "{error}");
+    stdout(&run(&dir, &["sync"]));
+
+    let updated = stdout(&add(&dir, &user, server, PASSWORD));
+    assert!(updated.contains("updated"), "{updated}");
+    let error = failure(&add(&dir, &common::user("second"), server, PASSWORD));
+    assert!(error.contains(&user), "{error}");
+
+    // The memory keychain is gone with the daemon.
+    drop(daemon);
+    let _daemon = start(&dir);
+    assert_eq!(status(&dir)["messages"], 3);
+    let error = failure(&run(&dir, &["sync"]));
+    assert!(error.contains("no password"), "{error}");
+    let account = status(&dir);
+    assert!(account["last_error"].is_string(), "{account}");
+    stdout(&add(&dir, &user, server, PASSWORD));
+    stdout(&run(&dir, &["sync"]));
+    assert_eq!(status(&dir)["last_error"], Value::Null);
+}
+
+/// Enough mail that a sync is still writing it when the test acts.
+const MANY: u64 = 400;
+
+/// A daemon, its account with [`MANY`] messages to fetch, and a `sync` whose client is killed
+/// once the first of them are stored.
+fn abandoned_sync(server: SocketAddr, dir: &Path) -> (Daemon, String) {
+    let user = common::user("abandoned");
+    let mut other = common::Client::login(server, &user);
+    for n in 0..MANY {
+        let mail = format!("From: a@example.org\r\nSubject: {n}\r\n\r\nHello.\r\n");
+        other.append("INBOX", "", mail.as_bytes());
+    }
+    let daemon = start(dir);
+    stdout(&add(dir, &user, server, PASSWORD));
+    let mut sync = spawn_locked(command(env!("CARGO_BIN_EXE_finchpost"), dir).arg("sync"));
+    let end = Instant::now() + DEADLINE;
+    while status(dir)["messages"] == 0 {
+        assert!(Instant::now() < end, "nothing was synced");
+        sleep(Duration::from_millis(10));
+    }
+    sync.kill().unwrap();
+    sync.wait().unwrap();
+    (daemon, user)
+}
+
+#[test]
+fn a_sync_goes_on_after_its_client_is_killed() {
+    let Some(server) = common::server("FINCHPOST_TEST_IMAP") else {
+        return;
+    };
+    let (_tmp, dir) = data_dir();
+    let _daemon = abandoned_sync(server, &dir);
+
+    let end = Instant::now() + DEADLINE;
+    loop {
+        let account = status(&dir);
+        if account["last_sync"].is_i64() {
+            assert_eq!(account["messages"], MANY, "{account}");
+            return;
+        }
+        assert!(Instant::now() < end, "the sync did not finish: {account}");
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// A pass puts off the idle exit, not retirement, also in the middle of its blocking work.
+#[test]
+fn a_daemon_retires_during_a_sync_and_the_next_one_completes_it() {
+    let Some(server) = common::server("FINCHPOST_TEST_IMAP") else {
+        return;
+    };
+    let (_tmp, dir) = data_dir();
+    let (mut daemon, user) = abandoned_sync(server, &dir);
+
+    // Closed at once: a retiring daemon waits a while for that, and the sync would go on.
+    retire(&dir).close();
+    let (code, err) = wait_exit(&mut daemon);
+    assert_eq!(code, Some(0), "{err}");
+    let store = Store::open(&dir).unwrap();
+    let account = store.accounts().unwrap()[0].id;
+    let left = store.counts(account).unwrap().pending;
+    assert!(left > 0, "the sync was over before the daemon left");
+    drop(store);
+
+    let _daemon = start(&dir);
+    stdout(&add(&dir, &user, server, PASSWORD));
+    stdout(&run(&dir, &["sync"]));
+    let account = status(&dir);
+    assert_eq!(account["messages"], MANY, "{account}");
+    assert_eq!(account["pending"], 0, "{account}");
+}

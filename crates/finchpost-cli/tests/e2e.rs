@@ -21,6 +21,13 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::runtime::Runtime;
 use tokio::time::timeout;
 
+// Only debug builds have a keychain other than the real one, which no test may touch.
+#[cfg(debug_assertions)]
+mod account;
+#[cfg(debug_assertions)]
+#[path = "../../finchpost-core/tests/common/mod.rs"]
+mod common;
+
 /// For reads, writes and waits in the tests. Longer than the deadline of the client.
 const DEADLINE: Duration = Duration::from_secs(30);
 /// An idle time no daemon reaches during a test.
@@ -91,16 +98,24 @@ fn spawn_locked(command: &mut Command) -> Child {
     command.spawn().unwrap()
 }
 
-/// `finchpost ping`, as a user would run it.
-fn ping_command(exe: impl AsRef<Path>, dir: impl AsRef<Path>) -> Command {
+/// `finchpost`, as a user would run it.
+fn command(exe: impl AsRef<Path>, dir: impl AsRef<Path>) -> Command {
     let mut command = Command::new(exe.as_ref());
     command
-        .arg("ping")
         .env("FINCHPOST_DIR", dir.as_ref())
         .env("FINCHPOST_IDLE_MS", LONG_IDLE_MS)
+        // The daemon it starts inherits this, and so stays away from the real keychain.
+        .env("FINCHPOST_KEYCHAIN", "memory")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command
+}
+
+/// `finchpost ping`.
+fn ping_command(exe: impl AsRef<Path>, dir: impl AsRef<Path>) -> Command {
+    let mut command = command(exe, dir);
+    command.arg("ping");
     command
 }
 
@@ -156,6 +171,7 @@ fn spawn_with_idle(dir: &Path, idle_ms: &str) -> Daemon {
         Command::new(daemon_exe())
             .env("FINCHPOST_DIR", dir)
             .env("FINCHPOST_IDLE_MS", idle_ms)
+            .env("FINCHPOST_KEYCHAIN", "memory")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped()),

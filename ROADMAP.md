@@ -23,14 +23,15 @@ Done when: `finchpost ping` round-trips through `finchpostd` on Linux, macOS and
 Done when: a daily inbox is readable offline from the CLI.
 
 - [x] **Decide:** how grouped commands are named: mail verbs are one word (`ls`, `read`, `thread`, `move`, `search`, `flag`, `tag`, `compose`, `reply`, `approve`, `sync`, `status`, `ping`), management commands are grouped (`account add`, `rule add`, `rule test`, `autostart enable`; action `account_add`) (§5)
-- [ ] SQLite store and content-addressed blob store; every table that needs it carries an account id from the start, although multiple accounts only arrive in M5
-- [ ] Credentials in the OS keychain
-- [ ] IMAP sync for one account, including CONDSTORE/QRESYNC and UID validity changes
+- [x] SQLite store and content-addressed blob store; every table that needs it carries an account id from the start, although multiple accounts only arrive in M5
+- [x] Credentials in the OS keychain
+- [x] `finchpost account add` sets up the IMAP account: the login is checked before anything is saved, and the password comes from a hidden prompt or stdin
+- [x] IMAP sync for one account, including CONDSTORE/QRESYNC and UID validity changes
 - [ ] IMAP IDLE for new mail
 - [ ] Opt-in setting to keep `finchpostd` running in the background, started at login on all three platforms
 - [ ] Threading
 - [ ] `finchpost ls`, `read`, `thread`, `sync`, `status`, all with `--json`
-- [ ] Sync tests in CI against a local Dovecot or Stalwart, including property tests
+- [x] Sync tests in CI against a local Dovecot or Stalwart, including property tests
 
 ## M2: Act
 

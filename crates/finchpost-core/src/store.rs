@@ -41,6 +41,17 @@ pub struct Account {
     pub last_error: Option<String>,
 }
 
+/// How much mail an account has.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Messages that a folder lists, each counted once.
+    pub messages: u32,
+    /// Placements still to download, in the newest generation of their folder.
+    pub pending: u32,
+    /// Placements given up on, see [`Store::mark_error`], in the same.
+    pub skipped: u32,
+}
+
 #[derive(Debug)]
 pub struct Folder {
     pub id: i64,
@@ -216,8 +227,9 @@ impl Store {
         Ok(Store { db, blobs })
     }
 
-    /// Adds the account, or updates the one with this address. A new host or user keeps the mail
-    /// but makes every folder start a new generation.
+    /// Adds the account, or updates the one with this address, which also forgets why its last
+    /// sync failed. A new host or user keeps the mail but makes every folder start a new
+    /// generation.
     pub fn save_account(&mut self, login: &Login) -> Result<i64> {
         let tx = self.db.transaction()?;
         let moved: Option<bool> = tx
@@ -230,7 +242,8 @@ impl Store {
         let id = tx.query_row(
             "INSERT INTO accounts (address, host, port, user, security)
              VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (address) DO UPDATE SET host = ?2, port = ?3, user = ?4, security = ?5
+             ON CONFLICT (address) DO UPDATE
+             SET host = ?2, port = ?3, user = ?4, security = ?5, last_error = NULL
              RETURNING id",
             params![
                 login.address,
@@ -268,6 +281,26 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn counts(&self, account: i64) -> Result<Counts> {
+        Ok(self.db.query_row(
+            "SELECT count(DISTINCT iif(p.uidvalidity = f.uidvalidity, p.message, NULL)),
+                    count(*) FILTER (WHERE p.message IS NULL AND p.error IS NULL
+                        AND p.uidvalidity = coalesce(f.pending_uidvalidity, f.uidvalidity)),
+                    count(*) FILTER (WHERE p.message IS NULL AND p.error IS NOT NULL
+                        AND p.uidvalidity = coalesce(f.pending_uidvalidity, f.uidvalidity))
+             FROM folders f JOIN placements p ON p.folder = f.id
+             WHERE f.account = ?1",
+            [account],
+            |r| {
+                Ok(Counts {
+                    messages: r.get(0)?,
+                    pending: r.get(1)?,
+                    skipped: r.get(2)?,
+                })
+            },
+        )?)
     }
 
     pub fn set_synced(&mut self, account: i64, at: i64) -> Result<()> {
@@ -1217,5 +1250,53 @@ mod tests {
         let account = &f.store.accounts().unwrap()[0];
         assert_eq!(account.last_sync, Some(200));
         assert_eq!(account.last_error, None);
+    }
+
+    #[test]
+    fn saving_the_account_again_drops_the_old_error() {
+        let mut f = Fixture::new();
+        f.store.set_synced(f.account, 100).unwrap();
+        f.store.set_sync_error(f.account, "wrong password").unwrap();
+        f.store.save_account(&login()).unwrap();
+        let account = &f.store.accounts().unwrap()[0];
+        assert_eq!((account.last_sync, &account.last_error), (Some(100), &None));
+    }
+
+    #[test]
+    fn counts_mail_listed_pending_and_skipped() {
+        let mut f = Fixture::new();
+        let counts = |f: &Fixture| {
+            let counts = f.store.counts(f.account).unwrap();
+            (counts.messages, counts.pending, counts.skipped)
+        };
+        assert_eq!(counts(&f), (0, 0, 0));
+        f.add(7, &[1, 2, 3, 4]);
+        f.fetch(7, 1, "one");
+        f.fetch(7, 2, "two");
+        f.store.mark_error(f.inbox, 7, 3, "too large").unwrap();
+        assert_eq!(counts(&f), (2, 1, 1));
+
+        // The same mail in a second folder is one message, and is waited for there on its own.
+        let other = f.store.add_folder(f.account, "Archive").unwrap();
+        f.store
+            .apply_delta(other, 9, None, &upserts(&[5, 6], &[]))
+            .unwrap();
+        f.store.attach(other, 9, &[body(5, "one")]).unwrap();
+        assert_eq!(counts(&f), (2, 2, 1));
+
+        // Removed from the server, its row stays and it is no longer counted.
+        let delta = Delta {
+            removed: std::iter::once(2..=2).collect(),
+            ..Delta::default()
+        };
+        f.store.apply_delta(f.inbox, 7, None, &delta).unwrap();
+        assert_eq!(counts(&f), (1, 2, 1));
+
+        // A generation that is not listed yet has mail to download, and none to count.
+        // What the old one still lacked, or gave up on, is not asked for any more.
+        f.add(8, &[1]);
+        assert_eq!(counts(&f), (1, 2, 0));
+        f.fetch(8, 1, "new");
+        assert_eq!(counts(&f), (1, 1, 0));
     }
 }
