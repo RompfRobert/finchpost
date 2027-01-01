@@ -438,7 +438,7 @@ pub fn request<A: Action>(action: &A) -> serde_json::Result<(&'static str, Value
 pub fn render<A: Action>(result: Value, json: bool) -> serde_json::Result<String> {
     let output: A::Output = serde_json::from_value(result)?;
     if json {
-        serde_json::to_string(&output)
+        Ok(text::json(&serde_json::to_string(&output)?))
     } else {
         Ok(output.to_string())
     }
@@ -620,16 +620,8 @@ impl fmt::Display for Status {
         writeln!(f, "messages: {}", account.messages)?;
         writeln!(f, "pending: {}", account.pending)?;
         writeln!(f, "skipped: {}", account.skipped)?;
-        let synced = account
-            .last_sync
-            .and_then(|at| chrono::DateTime::from_timestamp(at, 0));
-        match synced {
-            Some(at) => {
-                let at = at.with_timezone(&chrono::Local);
-                write!(f, "last sync: {}", at.format("%Y-%m-%d %H:%M"))?;
-            }
-            None => f.write_str("last sync: never")?,
-        }
+        let synced = account.last_sync.and_then(local_time);
+        write!(f, "last sync: {}", synced.as_deref().unwrap_or("never"))?;
         if let Some(error) = &account.last_error {
             write!(f, "\nlast error: {}", text::line(error))?;
         }
@@ -637,8 +629,221 @@ impl fmt::Display for Status {
     }
 }
 
+/// Unix seconds as the date and time here. `None` if no calendar has them.
+fn local_time(at: i64) -> Option<String> {
+    let at = chrono::DateTime::from_timestamp(at, 0)?.with_timezone(&chrono::Local);
+    Some(at.format("%Y-%m-%d %H:%M").to_string())
+}
+
+/// A field of a mail on one line, safe to print, or `empty` if nothing is left of it.
+fn field(text: &str, empty: &str) -> String {
+    let line = text::line(text);
+    if line.trim().is_empty() {
+        empty.into()
+    } else {
+        line
+    }
+}
+
+/// The part of a message's id that output shows.
+fn short(id: &str) -> String {
+    field(id, "").chars().take(8).collect()
+}
+
+const NO_DATE: &str = "(no date)";
+const NO_SENDER: &str = "(no sender)";
+const NO_SUBJECT: &str = "(no subject)";
+
+/// Most messages in one `ls` or `thread`.
+pub const MAX_LIST: u32 = 1000;
+
+/// List the messages of a folder, newest first.
+#[derive(Action, clap::Args, Serialize, Deserialize)]
+#[action(name = "ls", tier = "read", output = Listing)]
+pub struct ListMail {
+    /// The folder
+    #[arg(long, default_value = "INBOX")]
+    pub folder: String,
+    /// Only unread messages
+    #[arg(long)]
+    pub unread: bool,
+    /// How many at most, up to 1000
+    #[arg(long, default_value_t = 50,
+          value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_LIST)))]
+    pub limit: u32,
+}
+
+/// One message in a list.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Summary {
+    /// The whole id. Any unique start of 4 characters or more names the message.
+    pub id: String,
+    /// Unix seconds, as the sender wrote it.
+    pub date: Option<i64>,
+    pub from: String,
+    pub subject: String,
+    pub unread: bool,
+}
+
+impl fmt::Display for Summary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} {} {:16}  {:30}  {}",
+            short(&self.id),
+            if self.unread { '*' } else { ' ' },
+            self.date.and_then(local_time).as_deref().unwrap_or(NO_DATE),
+            field(&self.from, NO_SENDER)
+                .chars()
+                .take(30)
+                .collect::<String>(),
+            field(&self.subject, NO_SUBJECT),
+        )
+    }
+}
+
+/// One line for each.
+fn rows(f: &mut fmt::Formatter<'_>, messages: &[Summary]) -> fmt::Result {
+    for (n, message) in messages.iter().enumerate() {
+        if n > 0 {
+            f.write_str("\n")?;
+        }
+        fmt::Display::fmt(message, f)?;
+    }
+    Ok(())
+}
+
+/// Result of [`ListMail`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Listing {
+    pub folder: String,
+    pub messages: Vec<Summary>,
+    /// Fewer than asked for, because the reply would be too large.
+    pub truncated: bool,
+}
+
+impl fmt::Display for Listing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.messages.is_empty() {
+            return write!(f, "no messages to show in {}", text::line(&self.folder));
+        }
+        rows(f, &self.messages)?;
+        if self.truncated {
+            f.write_str("\n(cut: the rest would make the reply too large)")?;
+        }
+        Ok(())
+    }
+}
+
+/// Show a message: its headers, attachments and text.
+#[derive(Action, clap::Args, Serialize, Deserialize)]
+#[action(name = "read", tier = "read", output = Mail)]
+pub struct ReadMail {
+    /// The message id, or 4 or more characters from its start
+    pub id: String,
+    /// Only the header block, as it was written
+    #[arg(long, conflicts_with = "html")]
+    pub headers: bool,
+    /// Only the HTML body, as it was written
+    #[arg(long)]
+    pub html: bool,
+}
+
+/// Result of [`ReadMail`]. One of `text`, `html` and `headers` is there. All of it is what the
+/// sender wrote, and so untrusted.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Mail {
+    pub id: String,
+    pub date: Option<i64>,
+    pub from: String,
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub attachments: Vec<AttachmentInfo>,
+    /// Attachments there was no room for.
+    pub attachments_left_out: usize,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub headers: Option<String>,
+    /// The body or header block is longer than what is here.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AttachmentInfo {
+    pub name: Option<String>,
+    /// `type/subtype`, as the sender declared it.
+    pub content_type: String,
+    /// Bytes after transfer decoding.
+    pub size: u64,
+}
+
+impl fmt::Display for Mail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(raw) = self.headers.as_ref().or(self.html.as_ref()) {
+            f.write_str(text::body(raw).trim_end())?;
+        } else {
+            writeln!(f, "id: {}", short(&self.id))?;
+            let date = self.date.and_then(local_time);
+            writeln!(f, "date: {}", date.as_deref().unwrap_or(NO_DATE))?;
+            writeln!(f, "from: {}", field(&self.from, NO_SENDER))?;
+            for (name, value) in [("to", &self.to), ("cc", &self.cc)] {
+                let value = text::line(value);
+                if !value.is_empty() {
+                    writeln!(f, "{name}: {value}")?;
+                }
+            }
+            writeln!(f, "subject: {}", field(&self.subject, NO_SUBJECT))?;
+            // Above the body, which can then not pass its own lines off as these.
+            for attachment in &self.attachments {
+                writeln!(
+                    f,
+                    "attachment: {} ({}, {} bytes)",
+                    field(attachment.name.as_deref().unwrap_or_default(), "(no name)"),
+                    text::line(&attachment.content_type),
+                    attachment.size
+                )?;
+            }
+            if self.attachments_left_out > 0 {
+                writeln!(f, "and {} more attachments", self.attachments_left_out)?;
+            }
+            let body = text::body(self.text.as_deref().unwrap_or_default());
+            write!(f, "\n{}", body.trim_end())?;
+        }
+        if self.truncated {
+            f.write_str("\n(cut: the message is longer than what is shown)")?;
+        }
+        Ok(())
+    }
+}
+
+/// Show the messages of a conversation, oldest first.
+#[derive(Action, clap::Args, Serialize, Deserialize)]
+#[action(name = "thread", tier = "read", output = Conversation)]
+pub struct ShowThread {
+    /// The id of any message in it, or 4 or more characters from its start
+    pub id: String,
+}
+
+/// Result of [`ShowThread`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Conversation {
+    pub messages: Vec<Summary>,
+    /// The conversation is longer: the oldest are left out, but not the one asked for.
+    pub truncated: bool,
+}
+
+impl fmt::Display for Conversation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.truncated {
+            f.write_str("(cut: older messages of this conversation are left out)\n")?;
+        }
+        rows(f, &self.messages)
+    }
+}
+
 crate::actions! {
-    pub enum AnyAction { Ping, AccountAdd, SyncMail, GetStatus }
+    pub enum AnyAction { Ping, AccountAdd, SyncMail, GetStatus, ListMail, ReadMail, ShowThread }
 }
 
 #[cfg(test)]
@@ -682,6 +887,80 @@ mod tests {
             updated: false,
         };
         assert!(added.to_string().contains(CLEAN), "{added}");
+    }
+
+    #[test]
+    fn empty_mail_fields_get_a_placeholder_and_cuts_are_said() {
+        let row = Summary {
+            id: "0123456789abcdef".into(),
+            date: Some(i64::MAX),
+            // Nothing is left of it once it is safe.
+            from: "\u{1b}\u{202e} ".into(),
+            subject: String::new(),
+            unread: true,
+        };
+        let shown = row.to_string();
+        for part in ["01234567 * ", "(no date)", "(no sender)", "(no subject)"] {
+            assert!(shown.contains(part), "{part:?} in {shown:?}");
+        }
+        let listing = Listing {
+            folder: HOSTILE.into(),
+            messages: vec![],
+            truncated: false,
+        };
+        assert_eq!(
+            listing.to_string(),
+            format!("no messages to show in {CLEAN}")
+        );
+        let thread = Conversation {
+            messages: vec![row],
+            truncated: true,
+        };
+        assert!(thread.to_string().starts_with("(cut"), "{thread}");
+        let mut mail = Mail {
+            id: "ab".into(),
+            date: None,
+            from: String::new(),
+            to: String::new(),
+            cc: HOSTILE.into(),
+            subject: String::new(),
+            attachments: vec![AttachmentInfo {
+                name: None,
+                content_type: HOSTILE.into(),
+                size: 1,
+            }],
+            attachments_left_out: 2,
+            text: Some("body\n".into()),
+            html: None,
+            headers: None,
+            truncated: true,
+        };
+        assert_eq!(
+            mail.to_string(),
+            format!(
+                "id: ab\ndate: (no date)\nfrom: (no sender)\ncc: {CLEAN}\nsubject: (no subject)\n\
+                 attachment: (no name) ({CLEAN}, 1 bytes)\nand 2 more attachments\n\nbody\n\
+                 (cut: the message is longer than what is shown)"
+            )
+        );
+        mail.html = Some("<p>\u{1b}</p>\n".into());
+        mail.truncated = false;
+        assert_eq!(mail.to_string(), "<p></p>");
+    }
+
+    /// serde_json escapes only the C0 range: DEL, C1 and bidi would reach the terminal.
+    #[test]
+    fn json_escapes_what_a_terminal_obeys_and_keeps_the_text() {
+        let subject = "a\u{7f}\u{9b}31mb\u{202e}\u{2028}\u{200b}\\u009b é \u{1f600}";
+        let listing = Listing {
+            folder: subject.into(),
+            messages: vec![],
+            truncated: false,
+        };
+        let value = serde_json::to_value(listing).unwrap();
+        let shown = render::<ListMail>(value.clone(), true).unwrap();
+        assert_eq!(text::line(&shown), shown);
+        assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), value);
     }
 
     #[test]

@@ -29,8 +29,8 @@ Done when: a daily inbox is readable offline from the CLI.
 - [x] IMAP sync for one account, including CONDSTORE/QRESYNC and UID validity changes
 - [ ] IMAP IDLE for new mail
 - [ ] Opt-in setting to keep `finchpostd` running in the background, started at login on all three platforms
-- [ ] Threading
-- [ ] `finchpost ls`, `read`, `thread`, `sync`, `status`, all with `--json`
+- [x] Threading
+- [x] `finchpost ls`, `read`, `thread`, `sync`, `status`, all with `--json`
 - [x] Sync tests in CI against a local Dovecot or Stalwart, including property tests
 
 ## M2: Act

@@ -1,6 +1,8 @@
 //! Account tasks: runs syncs and answers the daemon's actions.
 //!
 //! One task per account owns its [`Syncer`], and so its connection, and runs one pass at a time.
+//! Reading mail needs neither: it comes from the store.
+//!
 //! A request waits for a pass that started after it: those that arrive during one share the next.
 //! A pass does not depend on anyone waiting for it.
 //!
@@ -10,17 +12,29 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
-use finchpost_proto::{AccountAdd, AccountAdded, AccountStatus, Secret, Status, Synced};
+use finchpost_proto::{
+    AccountAdd, AccountAdded, AccountStatus, AttachmentInfo, Conversation, ListMail, Listing,
+    MAX_LIST, Mail, ReadMail, Secret, ShowThread, Status, Summary, Synced,
+};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::{JoinHandle, spawn_blocking};
 
 use crate::imap::{Connection, TIMEOUT, default_tls};
+use crate::mime;
 use crate::secrets::Keychain;
-use crate::store::{Account, Login, SharedStore, Store, with_store};
+use crate::store::{Account, Login, Message, SharedStore, Store, with_store};
 use crate::sync::{Report, Syncer};
 
 const NO_ACCOUNT: &str =
     "no account yet, add one with `finchpost account add <address> --host <host>`";
+
+// A reply has a cap of 64 MiB, and JSON can turn each byte of these into six.
+/// Most of a body or header block that `read` gives.
+const MAX_SHOWN: usize = 8 << 20;
+/// Most attachments that `read` lists.
+const MAX_ATTACHMENTS: usize = 500;
+/// Most bytes of senders and subjects in one list.
+const MAX_ROWS: usize = 8 << 20;
 
 /// Called when a pass begins. What it returns is dropped when the pass is over.
 pub type Busy = Arc<dyn Fn() -> Box<dyn Send> + Send + Sync>;
@@ -164,6 +178,98 @@ impl Engine {
         Ok(Status { account })
     }
 
+    /// A folder's messages, newest first. Like `read` and `thread`, from the store only.
+    pub async fn ls(&self, list: ListMail) -> Result<Listing> {
+        let ListMail {
+            folder,
+            unread,
+            limit,
+        } = list;
+        ensure!(
+            (1..=MAX_LIST).contains(&limit),
+            "the limit must be 1 to {MAX_LIST}"
+        );
+        // The one name that IMAP compares without case.
+        let folder = if folder.eq_ignore_ascii_case("INBOX") {
+            "INBOX".into()
+        } else {
+            folder
+        };
+        self.with_account(move |store, account| {
+            let folders = store.folders(account)?;
+            ensure!(
+                !folders.is_empty(),
+                "no folders yet, run `finchpost sync` first"
+            );
+            let Some(found) = folders.iter().find(|f| f.name == folder) else {
+                let known: Vec<&str> = folders.iter().map(|f| f.name.as_str()).collect();
+                bail!(
+                    "no folder {folder:?}, the folders are: {}",
+                    known.join(", ")
+                );
+            };
+            let listed = store.list(found.id, unread, limit)?.into_iter().map(|l| {
+                let unread = !l.flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
+                (l.message, unread)
+            });
+            let (messages, truncated) = rows(listed.collect());
+            Ok(Listing {
+                folder,
+                messages,
+                truncated,
+            })
+        })
+        .await
+    }
+
+    /// One message.
+    pub async fn read(&self, read: ReadMail) -> Result<Mail> {
+        let ReadMail { id, headers, html } = read;
+        ensure!(
+            !(headers && html),
+            "choose the headers or the HTML, not both"
+        );
+        let (message, raw) = self
+            .with_account(move |store, account| {
+                let message = store.message(account, &id)?;
+                let raw = store.blob(&message.hash)?;
+                Ok((message, raw))
+            })
+            .await?;
+        // A large mail takes a while to parse: not with the store locked.
+        spawn_blocking(move || content(message, &raw, headers, html)).await?
+    }
+
+    /// The conversation of a message, oldest first.
+    pub async fn thread(&self, ShowThread { id }: ShowThread) -> Result<Conversation> {
+        self.with_account(move |store, account| {
+            let asked = store.message(account, &id)?;
+            // One more than fits, to know that some were left out.
+            let mut found = store.thread(account, asked.thread, &asked.hash, MAX_LIST + 1)?;
+            let more = found.len() > MAX_LIST as usize;
+            found.truncate(MAX_LIST as usize);
+            let (mut messages, cut) = rows(found);
+            messages.sort_by(|a, b| (a.date, &a.id).cmp(&(b.date, &b.id)));
+            Ok(Conversation {
+                messages,
+                truncated: more || cut,
+            })
+        })
+        .await
+    }
+
+    /// Work on the store of the account: no server and no keychain.
+    async fn with_account<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Store, i64) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        with_store(&self.store, |store| {
+            let account = store.accounts()?.into_iter().next().context(NO_ACCOUNT)?;
+            work(store, account.id)
+        })
+        .await
+    }
+
     /// The account with this address as it is set up, if it is. Fails if another one is.
     async fn known(&self, address: &str) -> Result<Option<Login>> {
         // ponytail: one account until M5.
@@ -184,6 +290,74 @@ impl Engine {
         let task = tokio::spawn(work(store, keychain, self.busy.clone(), received));
         Worker { requests, task }
     }
+}
+
+/// The rows of one reply, in the order given as far as they fit, and whether any were left out.
+fn rows(found: Vec<(Message, bool)>) -> (Vec<Summary>, bool) {
+    let all = found.len();
+    let mut room = MAX_ROWS;
+    let rows: Vec<_> = found
+        .into_iter()
+        .map_while(|(message, unread)| {
+            room = room.checked_sub(message.from.len() + message.subject.len())?;
+            Some(Summary {
+                id: message.hash,
+                date: message.date,
+                from: message.from,
+                subject: message.subject,
+                unread,
+            })
+        })
+        .collect();
+    let cut = rows.len() < all;
+    (rows, cut)
+}
+
+/// What `read` answers. Blocks.
+fn content(message: Message, raw: &[u8], headers: bool, html: bool) -> Result<Mail> {
+    let parsed = mime::parse(raw);
+    let cut_before = headers && parsed.headers_cut;
+    let mut shown = if headers {
+        parsed.headers
+    } else if html {
+        parsed
+            .html
+            .with_context(|| format!("{} has no HTML, leave out --html", message.short_id()))?
+    } else {
+        parsed.text
+    };
+    let truncated = shown.len() > MAX_SHOWN || cut_before;
+    shown.truncate(shown.floor_char_boundary(MAX_SHOWN));
+    let attachments_left_out = parsed.attachments.len().saturating_sub(MAX_ATTACHMENTS);
+    let attachments = parsed
+        .attachments
+        .into_iter()
+        .take(MAX_ATTACHMENTS)
+        .map(|a| AttachmentInfo {
+            name: a.name,
+            content_type: a.content_type,
+            size: a.size,
+        })
+        .collect();
+    let (text, html, headers) = match (headers, html) {
+        (true, _) => (None, None, Some(shown)),
+        (_, true) => (None, Some(shown), None),
+        _ => (Some(shown), None, None),
+    };
+    Ok(Mail {
+        id: message.hash,
+        date: message.date,
+        from: message.from,
+        to: message.to,
+        cc: message.cc,
+        subject: message.subject,
+        attachments,
+        attachments_left_out,
+        text,
+        html,
+        headers,
+        truncated,
+    })
 }
 
 /// Names the keychain entry. It says where the password was checked, so that an `account add`
@@ -307,7 +481,10 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::{sleep, timeout};
 
+    use finchpost_proto::rpc::{self, Response};
+
     use super::*;
+    use crate::store::{Body, Delta};
 
     const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -683,6 +860,203 @@ mod tests {
             ..world.login()
         };
         assert_eq!(world.password(&bob), None);
+    }
+
+    /// Puts these messages into INBOX, unread, as a sync would.
+    async fn place(world: &World, mails: Vec<Vec<u8>>) {
+        world.seed(None).await;
+        with_store(&world.engine.store, move |store| {
+            let account = store.accounts()?[0].id;
+            let inbox = store.add_folder(account, "INBOX")?;
+            let delta = Delta {
+                upserts: (1..=mails.len() as u32).map(|uid| (uid, vec![])).collect(),
+                ..Delta::default()
+            };
+            store.apply_delta(inbox, 1, None, &delta)?;
+            let bodies: Vec<_> = (1..)
+                .zip(mails)
+                .map(|(uid, raw)| Body {
+                    uid,
+                    header: mime::header(&raw),
+                    raw,
+                })
+                .collect();
+            store.attach(inbox, 1, &bodies)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    fn ls(folder: &str, limit: u32) -> ListMail {
+        ListMail {
+            folder: folder.into(),
+            unread: false,
+            limit,
+        }
+    }
+
+    fn read(id: &str) -> ReadMail {
+        ReadMail {
+            id: id.into(),
+            headers: false,
+            html: false,
+        }
+    }
+
+    fn why<T>(result: Result<T>) -> String {
+        format!("{:#}", result.err().expect("it worked"))
+    }
+
+    fn reply_size(output: impl serde::Serialize) -> usize {
+        let reply = Response::result(serde_json::Value::Null, output);
+        serde_json::to_vec(&reply).unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn reading_says_what_is_missing() {
+        let world = World::new().await;
+        let show = ShowThread { id: "abcd".into() };
+        for error in [
+            why(world.engine.ls(ls("INBOX", 50)).await),
+            why(world.engine.read(read("abcd")).await),
+            why(world.engine.thread(show).await),
+        ] {
+            assert!(error.contains("account add"), "{error}");
+        }
+        world.seed(None).await;
+        let error = why(world.engine.ls(ls("INBOX", 50)).await);
+        assert!(error.contains("finchpost sync"), "{error}");
+        place(&world, vec![b"Subject: one\r\n\r\n.".to_vec()]).await;
+        let error = why(world.engine.ls(ls("inbox ", 50)).await);
+        assert!(error.contains("the folders are: INBOX"), "{error}");
+        // A client can send any number, whatever the CLI allows.
+        for limit in [0, MAX_LIST + 1] {
+            let error = why(world.engine.ls(ls("INBOX", limit)).await);
+            assert!(error.contains("limit"), "{error}");
+        }
+        let both = ReadMail {
+            headers: true,
+            html: true,
+            ..read("abcd")
+        };
+        assert!(why(world.engine.read(both).await).contains("not both"));
+        assert_eq!(
+            world.engine.ls(ls("InBox", 1)).await.unwrap().folder,
+            "INBOX"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_huge_message_is_cut_to_fit_a_reply() {
+        let world = World::new().await;
+        let mut raw = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\n".to_vec();
+        // Each of these is six bytes of JSON.
+        raw.extend(std::iter::repeat_n(1, MAX_SHOWN + 10));
+        let name = "\u{1}".repeat(2000);
+        for _ in 0..MAX_ATTACHMENTS + 100 {
+            let part = format!(
+                "\r\n--x\r\nContent-Type: a/b\r\n\
+                 Content-Disposition: attachment; filename=\"{name}\"\r\n\r\nz"
+            );
+            raw.extend(part.into_bytes());
+        }
+        raw.extend(b"\r\n--x--\r\n");
+        place(&world, vec![raw]).await;
+        let id = world
+            .engine
+            .ls(ls("INBOX", 50))
+            .await
+            .unwrap()
+            .messages
+            .remove(0)
+            .id;
+        let mail = world.engine.read(read(&id)).await.unwrap();
+        assert!(mail.truncated);
+        assert_eq!(mail.text.as_ref().unwrap().len(), MAX_SHOWN);
+        assert_eq!(mail.attachments.len(), MAX_ATTACHMENTS);
+        assert_eq!(mail.attachments_left_out, 100);
+        assert!(reply_size(mail) < rpc::MAX_REPLY);
+    }
+
+    /// The parser cuts a header block long before `MAX_SHOWN`.
+    #[tokio::test]
+    async fn a_header_block_that_was_cut_says_so() {
+        let world = World::new().await;
+        let pad = format!("X-Pad: {}\r\n", "x".repeat(990));
+        let raw = format!("{}\r\nshort", pad.repeat(1100));
+        place(&world, vec![raw.into_bytes()]).await;
+        let id = world
+            .engine
+            .ls(ls("INBOX", 50))
+            .await
+            .unwrap()
+            .messages
+            .remove(0)
+            .id;
+        let headers = ReadMail {
+            headers: true,
+            ..read(&id)
+        };
+        assert!(world.engine.read(headers).await.unwrap().truncated);
+        assert!(!world.engine.read(read(&id)).await.unwrap().truncated);
+    }
+
+    #[test]
+    fn long_rows_are_left_out_of_a_reply() {
+        let message = |n: u32| Message {
+            hash: format!("{n:064x}"),
+            subject: "\u{1}".repeat(16 * 1024),
+            from: "\u{1}".repeat(16 * 1024),
+            to: String::new(),
+            cc: String::new(),
+            date: Some(i64::MIN),
+            thread: None,
+        };
+        let found = (0..MAX_LIST).map(|n| (message(n), true)).collect();
+        let (messages, truncated) = rows(found);
+        assert!(truncated);
+        assert!(!messages.is_empty());
+        let listing = Listing {
+            folder: "INBOX".into(),
+            messages,
+            truncated,
+        };
+        assert!(reply_size(listing) < rpc::MAX_REPLY);
+    }
+
+    /// `ls` no longer shows it, and `read` still does.
+    #[tokio::test]
+    async fn a_thread_has_the_message_asked_for_even_when_the_server_removed_it() {
+        let world = World::new().await;
+        let one = b"Message-ID: <a@example.org>\r\nSubject: one\r\n\r\n.".to_vec();
+        let two = b"In-Reply-To: <a@example.org>\r\nSubject: two\r\n\r\n.".to_vec();
+        place(&world, vec![one, two]).await;
+        let listed = world.engine.ls(ls("INBOX", 50)).await.unwrap().messages;
+        let one = listed
+            .iter()
+            .find(|m| m.subject == "one")
+            .unwrap()
+            .id
+            .clone();
+        with_store(&world.engine.store, |store| {
+            let account = store.accounts()?[0].id;
+            let inbox = store.folder(account, "INBOX")?.unwrap().id;
+            let delta = Delta {
+                removed: std::iter::once(1..=1).collect(),
+                ..Delta::default()
+            };
+            store.apply_delta(inbox, 1, None, &delta)
+        })
+        .await
+        .unwrap();
+        let show = ShowThread { id: one.clone() };
+        let thread = world.engine.thread(show).await.unwrap();
+        assert_eq!(thread.messages.len(), 2);
+        assert!(!thread.truncated);
+        let gone = thread.messages.iter().find(|m| m.id == one).unwrap();
+        assert!(!gone.unread);
+        assert_eq!(world.engine.read(read(&one)).await.unwrap().subject, "one");
     }
 
     #[tokio::test]

@@ -38,13 +38,21 @@ fn ping_metadata() {
     assert_eq!(Ping::META, PING);
     assert_eq!(
         AnyAction::ALL.map(|meta| meta.name),
-        ["ping", "account_add", "sync", "status"]
+        [
+            "ping",
+            "account_add",
+            "sync",
+            "status",
+            "ls",
+            "read",
+            "thread"
+        ]
     );
     assert_eq!(AnyAction::ALL[0], PING);
     let [_, add, ..] = AnyAction::ALL;
     assert_eq!((add.tier, add.secret), (Tier::Admin, Some("password")));
     // A new action changes the wire format.
-    assert_eq!(finchpost_proto::PROTOCOL, 2);
+    assert_eq!(finchpost_proto::PROTOCOL, 3);
 }
 
 #[test]

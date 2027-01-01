@@ -27,6 +27,8 @@ mod account;
 #[cfg(debug_assertions)]
 #[path = "../../finchpost-core/tests/common/mod.rs"]
 mod common;
+#[cfg(debug_assertions)]
+mod mail;
 
 /// For reads, writes and waits in the tests. Longer than the deadline of the client.
 const DEADLINE: Duration = Duration::from_secs(30);

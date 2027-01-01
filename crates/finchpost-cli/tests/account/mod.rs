@@ -12,12 +12,12 @@ use super::*;
 const ANN: &str = "ann@example.org";
 
 /// `finchpost <args>`.
-fn run(dir: &Path, args: &[&str]) -> Output {
+pub(super) fn run(dir: &Path, args: &[&str]) -> Output {
     output(command(env!("CARGO_BIN_EXE_finchpost"), dir).args(args))
 }
 
 /// `finchpost account add`, with the password piped in.
-fn add(dir: &Path, address: &str, server: SocketAddr, password: &str) -> Output {
+pub(super) fn add(dir: &Path, address: &str, server: SocketAddr, password: &str) -> Output {
     let (host, port) = (server.ip().to_string(), server.port().to_string());
     let mut child = spawn_locked(
         command(env!("CARGO_BIN_EXE_finchpost"), dir)
@@ -31,13 +31,13 @@ fn add(dir: &Path, address: &str, server: SocketAddr, password: &str) -> Output 
     finish(child)
 }
 
-fn stdout(out: &Output) -> String {
+pub(super) fn stdout(out: &Output) -> String {
     assert!(out.status.success(), "{}", stderr(out));
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// What the failed command said.
-fn failure(out: &Output) -> String {
+pub(super) fn failure(out: &Output) -> String {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(out));
     assert!(out.stdout.is_empty());
     stderr(out)

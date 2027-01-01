@@ -121,6 +121,9 @@ pub struct Listed {
     pub flags: Vec<String>,
 }
 
+/// Of a placement `p`.
+const UNSEEN: &str = "instr(lower(' ' || p.flags || ' '), ' \\seen ') = 0";
+
 /// One step per schema version, which is `PRAGMA user_version`. Only ever add to the end.
 pub(crate) const MIGRATIONS: &[&str] = &["
 CREATE TABLE accounts (
@@ -542,7 +545,7 @@ impl Store {
              FROM folders f
              JOIN placements p ON p.folder = f.id AND p.uidvalidity = f.uidvalidity
              JOIN messages m ON m.id = p.message
-             WHERE f.id = ?1 AND NOT (?2 AND instr(lower(' ' || p.flags || ' '), ' \\seen '))
+             WHERE f.id = ?1 AND (NOT ?2 OR {UNSEEN})
              ORDER BY m.date DESC, p.uid DESC LIMIT ?3"
         ))?;
         let rows = query.query_map(params![folder, unread, limit], |r| {
@@ -580,17 +583,28 @@ impl Store {
         found.pop().with_context(|| format!("no message {id}"))
     }
 
-    /// The messages of a thread that some folder still lists, oldest first.
-    pub fn thread(&self, account: i64, thread: i64) -> Result<Vec<Message>> {
+    /// The message with the hash `keep`, then those of the thread that some folder still lists,
+    /// newest first, up to `limit` in all. Each with whether a folder lists it as unread.
+    pub fn thread(
+        &self,
+        account: i64,
+        thread: Option<i64>,
+        keep: &str,
+        limit: u32,
+    ) -> Result<Vec<(Message, bool)>> {
+        let listed = "SELECT 1 FROM placements p
+             JOIN folders f ON f.id = p.folder AND f.uidvalidity = p.uidvalidity
+             WHERE p.message = m.id";
+        // The `+` keeps SQLite on the thread index: otherwise it walks the whole account.
         let mut query = self.db.prepare(&format!(
-            "SELECT {MESSAGE} FROM messages m
-             WHERE m.account = ?1 AND m.thread = ?2 AND EXISTS (
-                 SELECT 1 FROM placements p
-                 JOIN folders f ON f.id = p.folder AND f.uidvalidity = p.uidvalidity
-                 WHERE p.message = m.id)
-             ORDER BY m.date, m.sha256"
+            "SELECT {MESSAGE}, EXISTS ({listed} AND {UNSEEN}) FROM messages m
+             WHERE (m.account = ?1 AND m.sha256 = ?3)
+                 OR (+m.account = ?1 AND m.thread = ?2 AND EXISTS ({listed}))
+             ORDER BY m.sha256 = ?3 DESC, m.date DESC, m.sha256 DESC LIMIT ?4"
         ))?;
-        let rows = query.query_map(params![account, thread], message_from)?;
+        let rows = query.query_map(params![account, thread, keep, limit], |r| {
+            Ok((message_from(r)?, r.get(7)?))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1214,11 +1228,20 @@ mod tests {
         assert_eq!(find("root"), thread);
         assert_ne!(find("alone"), thread);
         let subjects = |f: &Fixture, account: i64| -> Vec<String> {
-            let messages = f.store.thread(account, thread).unwrap();
-            messages.into_iter().map(|m| m.subject).collect()
+            let messages = f.store.thread(account, Some(thread), "", 100).unwrap();
+            // Newest first.
+            messages.into_iter().rev().map(|(m, _)| m.subject).collect()
         };
         assert_eq!(subjects(&f, f.account), ["root", "gone", "reply"]);
         assert!(subjects(&f, f.account + 1).is_empty());
+        // The one asked for stays when the limit cuts, although it is the oldest.
+        let root = listed.iter().find(|l| l.message.subject == "root").unwrap();
+        let cut = f
+            .store
+            .thread(f.account, Some(thread), &root.message.hash, 2)
+            .unwrap();
+        let cut: Vec<_> = cut.iter().map(|(m, _)| m.subject.as_str()).collect();
+        assert_eq!(cut, ["root", "reply"]);
 
         // A message that left every folder is not listed, and still links its thread.
         let removed = Delta {

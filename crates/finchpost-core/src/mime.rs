@@ -24,6 +24,8 @@ pub struct Parsed {
     pub header: Header,
     /// The header block as it was written.
     pub headers: String,
+    /// The block is longer than `headers`.
+    pub headers_cut: bool,
     /// The text body, converted from HTML if there is no text part.
     pub text: String,
     pub html: Option<String>,
@@ -59,16 +61,17 @@ pub fn parse(raw: &[u8]) -> Parsed {
     };
     let root = message.root();
     // Cut before it is converted: the block is as long as the sender made it.
-    let block = root.root_part().raw_headers();
-    let block = &block[..block.len().min(MAX_HEADER_BLOCK)];
+    let whole = root.root_part().raw_headers();
+    let block = &whole[..whole.len().min(MAX_HEADER_BLOCK)];
+    let headers = String::from_utf8_lossy(block).into_owned();
+    // Bytes that are not UTF-8 grow in the conversion, so that may need a cut too.
+    let headers_cut = block.len() < whole.len() || headers.len() > MAX_HEADER_BLOCK;
     // Not `html_bodies`, which makes up HTML for plain text.
     let html: Vec<_> = root.html_body().filter_map(|p| p.html_utf8()).collect();
     Parsed {
         header: header_of(&message),
-        headers: cut(
-            String::from_utf8_lossy(block).into_owned(),
-            MAX_HEADER_BLOCK,
-        ),
+        headers: cut(headers, MAX_HEADER_BLOCK),
+        headers_cut,
         text: root.text_bodies().collect::<Vec<_>>().join("\n"),
         html: (!html.is_empty()).then(|| html.join("\n")),
         // Everything that is not shown as body text. The parser's own list leaves out inline

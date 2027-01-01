@@ -23,8 +23,9 @@ use finchpost_core::engine::{Busy, Engine};
 use finchpost_proto::rpc::{self, HelloReply, Request, Response, Version};
 use finchpost_proto::transport::{self, Listener};
 use finchpost_proto::{
-    AccountAdd, AccountAdded, Action, AnyAction, EXIT_ALREADY_RUNNING, GetStatus, PROTOCOL, Ping,
-    Pong, Status, SyncMail, Synced, paths, text,
+    AccountAdd, AccountAdded, Action, AnyAction, Conversation, EXIT_ALREADY_RUNNING, GetStatus,
+    ListMail, Listing, Mail, PROTOCOL, Ping, Pong, ReadMail, ShowThread, Status, SyncMail, Synced,
+    paths, text,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
@@ -394,6 +395,9 @@ async fn handle(daemon: Daemon, request: Request) -> Response {
         Ok(AnyAction::AccountAdd(action)) => respond(id, daemon, action, account_add).await,
         Ok(AnyAction::SyncMail(action)) => respond(id, daemon, action, sync).await,
         Ok(AnyAction::GetStatus(action)) => respond(id, daemon, action, status).await,
+        Ok(AnyAction::ListMail(action)) => respond(id, daemon, action, ls).await,
+        Ok(AnyAction::ReadMail(action)) => respond(id, daemon, action, read).await,
+        Ok(AnyAction::ShowThread(action)) => respond(id, daemon, action, thread).await,
         Err((code, message)) => Response::error(id, code, message),
     }
 }
@@ -433,6 +437,18 @@ async fn sync(daemon: Daemon, SyncMail {}: SyncMail) -> anyhow::Result<Synced> {
 
 async fn status(daemon: Daemon, GetStatus {}: GetStatus) -> anyhow::Result<Status> {
     daemon.engine.status().await
+}
+
+async fn ls(daemon: Daemon, list: ListMail) -> anyhow::Result<Listing> {
+    daemon.engine.ls(list).await
+}
+
+async fn read(daemon: Daemon, read: ReadMail) -> anyhow::Result<Mail> {
+    daemon.engine.read(read).await
+}
+
+async fn thread(daemon: Daemon, show: ShowThread) -> anyhow::Result<Conversation> {
+    daemon.engine.thread(show).await
 }
 
 #[cfg(test)]
