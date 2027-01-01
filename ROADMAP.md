@@ -16,7 +16,7 @@ Done when: `finchpost ping` round-trips through `finchpostd` on Linux, macOS and
 - [ ] Clients start `finchpostd` when it is not running; it exits when idle with no clients connected
 - [ ] `ping` action, generated into the CLI from its definition
 - [ ] CI on all three platforms: build, test, lint, format
-- [ ] Build and test commands added to [CLAUDE.md](CLAUDE.md)
+- [x] Build and test commands added to [CLAUDE.md](CLAUDE.md)
 
 ## M1: Read
 

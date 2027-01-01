@@ -4,7 +4,7 @@ Cross-platform, local-first mail client in Rust. One engine (`finchpostd`) with 
 
 `AGENTS.md` is a symlink to this file. Edit `CLAUDE.md` only.
 
-**Status: M0 in progress.** So far `finchpost ping` works against a manually started `finchpostd` on Unix.
+**Status: M0 in progress.** So far `finchpost ping` works against a manually started `finchpostd` on Linux, macOS and Windows.
 
 - [docs/DESIGN.md](docs/DESIGN.md): vision, architecture, agent safety. Read it before designing anything.
 - [ROADMAP.md](ROADMAP.md): milestones and open decisions. Check the current milestone before starting work.
@@ -16,6 +16,12 @@ cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --workspace     # required first: CLI tests use the finchpostd binary
 cargo test --workspace
+```
+
+To lint the Windows code from another OS (it can only be run on Windows), once `rustup target add x86_64-pc-windows-msvc` has been done:
+
+```sh
+cargo clippy --workspace --all-targets --target x86_64-pc-windows-msvc -- -D warnings
 ```
 
 ## Rules that must hold

@@ -58,12 +58,12 @@ pub struct Client {
 impl Client {
     /// Connects to the daemon serving `dir` and exchanges `hello`.
     pub async fn connect(dir: &Path) -> Result<Client, Error> {
-        let stream = transport::connect(dir).await.map_err(|e| match e.kind() {
-            // NotConnected: the daemon died before its uid could be checked.
-            ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::NotConnected => {
+        let stream = transport::connect(dir).await.map_err(|e| {
+            if no_daemon(&e) {
                 Error::Unavailable(e)
+            } else {
+                Error::Io(e)
             }
-            _ => Error::Io(e),
         })?;
         let mut client = Client {
             stream: BufReader::new(stream),
@@ -72,7 +72,7 @@ impl Client {
         let params = serde_json::to_value(Version::current()).map_err(|e| Error::Io(e.into()))?;
         let reply: HelloReply = client.call("hello", params).await.map_err(|e| match e {
             // Gone before answering: nothing was done, so this counts as no daemon.
-            Error::Io(e) if connection_lost(e.kind()) => Error::Unavailable(e),
+            Error::Io(e) if no_daemon(&e) => Error::Unavailable(e),
             e => e,
         })?;
         if reply.protocol != PROTOCOL {
@@ -114,9 +114,51 @@ impl Client {
     }
 }
 
-fn connection_lost(kind: ErrorKind) -> bool {
+/// Windows only, and std gives it no kind of its own.
+const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+
+/// Whether no daemon took the connection, so that trying again is safe. Only for errors from
+/// before the `hello` reply.
+fn no_daemon(e: &io::Error) -> bool {
+    use ErrorKind::*;
     matches!(
-        kind,
-        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
-    )
+        e.kind(),
+        NotFound
+            | ConnectionRefused
+            | ConnectionReset
+            // The daemon died before its uid could be checked.
+            | NotConnected
+            | BrokenPipe
+            | UnexpectedEof
+            // A full backlog on Linux, a busy pipe on Windows.
+            | WouldBlock
+    ) || (cfg!(windows) && e.raw_os_error() == Some(ERROR_PIPE_NOT_CONNECTED))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only these are worth retrying. An access or owner problem never is.
+    #[test]
+    fn no_daemon_is_told_apart_from_other_failures() {
+        use ErrorKind::*;
+        for kind in [
+            NotFound,
+            ConnectionRefused,
+            ConnectionReset,
+            NotConnected,
+            BrokenPipe,
+            UnexpectedEof,
+            // A full backlog on Linux, a busy pipe on Windows.
+            WouldBlock,
+        ] {
+            assert!(no_daemon(&kind.into()), "{kind}");
+        }
+        for kind in [PermissionDenied, InvalidData, InvalidInput, Other] {
+            assert!(!no_daemon(&kind.into()), "{kind}");
+        }
+        let raw = io::Error::from_raw_os_error(ERROR_PIPE_NOT_CONNECTED);
+        assert_eq!(no_daemon(&raw), cfg!(windows));
+    }
 }

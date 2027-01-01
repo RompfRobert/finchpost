@@ -157,7 +157,9 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

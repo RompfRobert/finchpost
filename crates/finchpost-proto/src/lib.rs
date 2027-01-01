@@ -2,15 +2,11 @@
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(not(unix))]
-compile_error!("only the Unix transport exists, the Windows named pipe arrives in slice 1b");
-
-#[cfg(unix)]
 pub mod client;
 pub mod paths;
 pub mod rpc;
-#[cfg(unix)]
-#[path = "unix.rs"]
+#[cfg_attr(unix, path = "unix.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
 pub mod transport;
 
 /// Raised on every change to the wire format.

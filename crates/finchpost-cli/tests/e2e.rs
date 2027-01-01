@@ -1,23 +1,28 @@
 //! End to end: the real `finchpost` against a real (or fake) `finchpostd`.
-#![cfg(unix)]
 
+#[cfg(unix)]
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{ErrorKind, Read};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use finchpost_proto::transport::{self, ClientStream, Listener};
 use finchpost_proto::{EXIT_ALREADY_RUNNING, PROTOCOL};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::runtime::Runtime;
+use tokio::time::timeout;
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
 fn daemon_exe() -> PathBuf {
-    let path = Path::new(env!("CARGO_BIN_EXE_finchpost")).with_file_name("finchpostd");
+    let path = Path::new(env!("CARGO_BIN_EXE_finchpost"))
+        .with_file_name(format!("finchpostd{}", std::env::consts::EXE_SUFFIX));
     assert!(
         path.exists(),
         "{} is missing, run `cargo build --workspace` first",
@@ -89,7 +94,10 @@ fn wait_exit(daemon: &mut Daemon) -> (Option<i32>, String) {
 
 /// Starts a daemon and waits until it answers.
 fn start(dir: &Path) -> Daemon {
-    let mut daemon = spawn(dir);
+    wait_ready(dir, spawn(dir))
+}
+
+fn wait_ready(dir: &Path, mut daemon: Daemon) -> Daemon {
     let end = Instant::now() + DEADLINE;
     loop {
         if ping(dir, &[]).status.success() {
@@ -113,30 +121,60 @@ fn assert_ping(dir: &Path, daemon: &Daemon) {
     );
 }
 
-struct Raw(BufReader<UnixStream>);
+fn runtime() -> Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+/// One end of a connection, driven by hand. The stream comes first, to be dropped first.
+struct Raw<S = ClientStream>(BufReader<S>, Runtime);
 
 impl Raw {
-    fn new(stream: UnixStream) -> Raw {
-        stream.set_read_timeout(Some(DEADLINE)).unwrap();
-        stream.set_write_timeout(Some(DEADLINE)).unwrap();
-        Raw(BufReader::new(stream))
-    }
-
     fn connect(dir: &Path) -> Raw {
-        Raw::new(UnixStream::connect(dir.join("finchpostd.sock")).unwrap())
+        let runtime = runtime();
+        let end = Instant::now() + DEADLINE;
+        let stream = loop {
+            match runtime.block_on(transport::connect(dir)) {
+                Ok(stream) => break stream,
+                // A busy Windows pipe, until the daemon has made the next instance.
+                Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+                    sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("connect: {e}"),
+            }
+        };
+        Raw(BufReader::new(stream), runtime)
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Raw<S> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let stream = self.0.get_mut();
+        self.1
+            .block_on(async { timeout(DEADLINE, stream.write_all(bytes)).await })
+            .expect("write timed out")
     }
 
     fn send(&mut self, line: &str) {
-        writeln!(self.0.get_mut(), "{line}").unwrap();
+        self.write(format!("{line}\n").as_bytes()).unwrap();
     }
 
     /// The next line from the peer, or `None` once it has closed the connection.
     fn recv(&mut self) -> Option<Value> {
         let mut line = String::new();
-        match self.0.read_line(&mut line) {
+        let stream = &mut self.0;
+        let read = self
+            .1
+            .block_on(async { timeout(DEADLINE, stream.read_line(&mut line)).await })
+            .expect("read timed out");
+        match read {
             Ok(0) => None,
             Ok(_) => Some(serde_json::from_str(&line).unwrap()),
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => None,
+            Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) => {
+                None
+            }
             Err(e) => panic!("read: {e}"),
         }
     }
@@ -174,8 +212,11 @@ fn ping_prints_pid_and_version_as_text_and_json() {
         )
     );
     assert_ping(&dir, &daemon);
-    let mode = fs::metadata(&dir).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o700);
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 }
 
 #[test]
@@ -199,9 +240,10 @@ fn a_second_daemon_exits_and_the_first_keeps_answering() {
 }
 
 #[test]
-fn a_new_daemon_works_after_sigkill() {
+fn a_new_daemon_works_after_a_hard_kill() {
     let (_tmp, dir) = data_dir();
     drop(start(&dir));
+    #[cfg(unix)]
     assert!(
         dir.join("finchpostd.sock").exists(),
         "the socket should be stale"
@@ -219,6 +261,19 @@ fn a_new_daemon_works_after_sigkill() {
     assert!(client.recv().is_none());
 }
 
+/// The pipe name comes from the directory itself, not from how its path is written.
+#[cfg(windows)]
+#[test]
+fn another_spelling_of_the_directory_finds_the_same_daemon() {
+    let (_tmp, dir) = data_dir();
+    let daemon = start(&dir);
+
+    let upper = PathBuf::from(dir.to_str().unwrap().to_uppercase());
+    assert_ping(&upper, &daemon);
+    assert_ping(&dir.join("."), &daemon);
+}
+
+#[cfg(unix)]
 #[test]
 fn a_data_directory_open_to_others_is_refused() {
     let (_tmp, dir) = data_dir();
@@ -235,6 +290,7 @@ fn a_data_directory_open_to_others_is_refused() {
     assert!(!dir.join("finchpostd.sock").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn a_data_directory_of_another_user_is_refused() {
     let (tmp, _) = data_dir();
@@ -271,6 +327,7 @@ fn a_closed_stdout_is_an_error_not_a_panic() {
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_too_long_socket_path_is_a_clear_error() {
     let (_tmp, dir) = data_dir();
@@ -335,11 +392,18 @@ fn a_lost_connection_exits_3_before_hello_and_1_after() {
 /// Pings a fake daemon that answers one request with each reply, then reads one more and closes.
 fn ping_fake_daemon(replies: Vec<Value>) -> Output {
     let (_tmp, dir) = data_dir();
-    fs::create_dir(&dir).unwrap();
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let listener = UnixListener::bind(dir.join("finchpostd.sock")).unwrap();
+    transport::prepare_data_dir(&dir).unwrap();
+    let runtime = runtime();
+    let mut listener = {
+        let _guard = runtime.enter();
+        Listener::bind(&dir).unwrap()
+    };
     let fake = std::thread::spawn(move || {
-        let mut client = Raw::new(listener.accept().unwrap().0);
+        let stream = runtime
+            .block_on(async { timeout(DEADLINE, listener.accept()).await })
+            .expect("nothing connected")
+            .unwrap();
+        let mut client = Raw(BufReader::new(stream), runtime);
         for reply in replies {
             client.recv().unwrap();
             client.send(&reply.to_string());
@@ -363,7 +427,7 @@ fn the_daemon_survives_hostile_input() {
         if greeted {
             client.hello(PROTOCOL);
         }
-        let _ = client.0.get_mut().write_all(&vec![b'a'; 2 << 20]);
+        let _ = client.write(&vec![b'a'; 2 << 20]);
         assert_eq!(client.recv().unwrap()["error"]["code"], -32700);
         assert!(client.recv().is_none());
         assert_ping(&dir, &daemon);
@@ -404,6 +468,10 @@ fn a_silent_connection_is_dropped() {
 
     let opened = Instant::now();
     let mut silent = Raw::connect(&dir);
+    // A Windows pipe is busy until the daemon has made the next instance.
+    while cfg!(windows) && !ping(&dir, &[]).status.success() && opened.elapsed() < DEADLINE {
+        sleep(Duration::from_millis(10));
+    }
     assert_ping(&dir, &daemon);
     assert!(silent.recv().is_none());
     assert!(

@@ -9,33 +9,40 @@ pub fn data_dir() -> io::Result<PathBuf> {
     resolve(
         std::env::var_os("FINCHPOST_DIR"),
         std::env::var_os("XDG_DATA_HOME"),
+        std::env::var_os("APPDATA"),
         std::env::home_dir(),
-        cfg!(target_os = "macos"),
+        std::env::consts::OS,
     )
 }
 
 fn resolve(
     finchpost_dir: Option<OsString>,
     xdg_data_home: Option<OsString>,
+    appdata: Option<OsString>,
     home: Option<PathBuf>,
-    macos: bool,
+    os: &str,
 ) -> io::Result<PathBuf> {
     if let Some(dir) = finchpost_dir.filter(|dir| !dir.is_empty()) {
         return std::path::absolute(dir);
     }
-    // The XDG spec says to ignore relative values.
-    let xdg = xdg_data_home
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute());
-    if let Some(xdg) = xdg.filter(|_| !macos) {
-        return Ok(xdg.join("finchpost"));
-    }
-    let home = home.filter(|home| home.is_absolute()).ok_or_else(|| {
+    // Relative values are ignored, as the XDG spec says.
+    let absolute = |dir: Option<PathBuf>| dir.filter(|dir| dir.is_absolute());
+    let missing = |what: &str| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "no home directory, set FINCHPOST_DIR",
+            format!("no {what}, set FINCHPOST_DIR"),
         )
-    })?;
+    };
+    if os == "windows" {
+        let appdata =
+            absolute(appdata.map(PathBuf::from)).ok_or_else(|| missing("APPDATA directory"))?;
+        return Ok(appdata.join("Finchpost"));
+    }
+    let macos = os == "macos";
+    if let Some(xdg) = absolute(xdg_data_home.map(PathBuf::from)).filter(|_| !macos) {
+        return Ok(xdg.join("finchpost"));
+    }
+    let home = absolute(home).ok_or_else(|| missing("home directory"))?;
     Ok(home.join(if macos {
         "Library/Application Support/Finchpost"
     } else {
@@ -43,43 +50,91 @@ fn resolve(
     }))
 }
 
+/// 64-bit FNV-1a over the UTF-16 units of a path, each as two bytes, low byte first. It is part of
+/// the Windows pipe name, so it must never change, or a new client cannot find an old daemon.
+/// Std's hasher gives no such promise.
+#[cfg(any(windows, test))]
+pub(crate) fn dir_hash(utf16: impl IntoIterator<Item = u16>) -> u64 {
+    utf16
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
 
-    fn dir(finchpost: Option<&str>, xdg: Option<&str>, home: Option<&str>, macos: bool) -> PathBuf {
+    /// What makes a path absolute here.
+    const ROOT: &str = if cfg!(windows) { "C:" } else { "" };
+
+    fn abs(path: &str) -> String {
+        format!("{ROOT}{path}")
+    }
+
+    fn dir(
+        finchpost: Option<&str>,
+        xdg: Option<&str>,
+        appdata: Option<&str>,
+        home: Option<&str>,
+        os: &str,
+    ) -> io::Result<PathBuf> {
         resolve(
             finchpost.map(Into::into),
             xdg.map(Into::into),
+            appdata.map(Into::into),
             home.map(Into::into),
-            macos,
+            os,
         )
-        .unwrap()
     }
 
     #[test]
     fn data_directory_resolution() {
-        let home = Some("/home/a");
-        assert_eq!(dir(Some("/x"), Some("/y"), home, false), Path::new("/x"));
-        let cwd = std::env::current_dir().unwrap();
-        assert_eq!(dir(Some("rel"), None, None, false), cwd.join("rel"));
+        let (x, y, roaming) = (abs("/x"), abs("/y"), abs("/roaming"));
+        let (x, y, roaming) = (Some(x.as_str()), Some(y.as_str()), Some(roaming.as_str()));
+        let home = abs("/home/a");
+        let home = Some(home.as_str());
+        let at = |path: &str| PathBuf::from(abs(path));
+        for os in ["linux", "macos", "windows"] {
+            assert_eq!(dir(x, y, roaming, home, os).unwrap(), at("/x"));
+            let cwd = std::env::current_dir().unwrap();
+            let relative = dir(Some("rel"), None, None, None, os).unwrap();
+            assert_eq!(relative, cwd.join("rel"));
+        }
 
-        let linux = Path::new("/home/a/.local/share/finchpost");
-        assert_eq!(dir(None, None, home, false), linux);
-        assert_eq!(dir(Some(""), Some(""), home, false), linux);
-        assert_eq!(dir(None, Some("rel"), home, false), linux);
+        let linux = at("/home/a/.local/share/finchpost");
+        let resolved = |finchpost, xdg| dir(finchpost, xdg, roaming, home, "linux").unwrap();
+        assert_eq!(resolved(None, None), linux);
+        assert_eq!(resolved(Some(""), Some("")), linux);
+        assert_eq!(resolved(None, Some("rel")), linux);
+        assert_eq!(resolved(None, y), at("/y/finchpost"));
+
         assert_eq!(
-            dir(None, Some("/y"), home, false),
-            Path::new("/y/finchpost")
+            dir(None, y, roaming, home, "macos").unwrap(),
+            Path::new(&abs("/home/a/Library/Application Support/Finchpost"))
         );
-
         assert_eq!(
-            dir(None, Some("/y"), home, true),
-            Path::new("/home/a/Library/Application Support/Finchpost")
+            dir(None, y, roaming, home, "windows").unwrap(),
+            at("/roaming/Finchpost")
         );
         for bad in [None, Some(""), Some("rel")] {
-            assert!(resolve(None, None, bad.map(Into::into), false).is_err());
+            assert!(dir(None, None, roaming, bad, "linux").is_err());
+            assert!(dir(None, None, bad, home, "windows").is_err());
         }
+    }
+
+    /// The Windows pipe name contains this, so the values must never change.
+    #[test]
+    fn dir_hash_is_stable() {
+        let hash = |text: &str| dir_hash(text.encode_utf16());
+        assert_eq!(hash(""), 0xcbf29ce484222325);
+        assert_eq!(hash(r"C:\Users\a"), 0xb09f52d361fcb10f);
+        assert_eq!(
+            hash("\\\\?\\C:\\Users\\Bj\u{f6}rn\\\u{1f426}"),
+            0xe7cb591abbb61af4
+        );
     }
 }
