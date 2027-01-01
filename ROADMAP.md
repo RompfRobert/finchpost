@@ -2,7 +2,7 @@
 
 This is the only copy of the roadmap. The reasoning behind it lives in [docs/DESIGN.md](docs/DESIGN.md); section numbers (§) below refer to that document.
 
-**Current milestone: M0.** Milestones are done in order, and each one is finished only when its "Done when" line is true. Items marked **Decide** are open questions that block the milestone they sit in.
+**Current milestone: M1.** Milestones are done in order, and each one is finished only when its "Done when" line is true. Items marked **Decide** are open questions that block the milestone they sit in.
 
 ## M0: Skeleton
 
