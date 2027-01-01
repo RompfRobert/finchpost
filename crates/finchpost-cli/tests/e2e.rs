@@ -420,6 +420,48 @@ fn an_idle_daemon_exits_but_not_while_a_client_is_connected() {
     assert_no_socket(&dir);
 }
 
+/// The daemon refuses, as a start at login would not know `FINCHPOST_DIR`. The home folder is
+/// moved as well, and systemd cut off, so that a broken check could only write into the temporary
+/// directory. Not on Windows, where nothing moves the `Run` key.
+#[cfg(unix)]
+#[test]
+fn autostart_is_refused_for_a_data_directory_that_is_not_the_default() {
+    let (tmp, dir) = data_dir();
+    let home = tmp.tmp.path().join("home");
+    for verb in ["enable", "disable"] {
+        let out = output(
+            command(env!("CARGO_BIN_EXE_finchpost"), &dir)
+                .args(["autostart", verb])
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .env("XDG_RUNTIME_DIR", &home)
+                .env_remove("DBUS_SESSION_BUS_ADDRESS"),
+        );
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let error = stderr(&out);
+        assert!(error.contains("default data directory"), "{error}");
+    }
+    assert!(!home.exists(), "something was written");
+}
+
+/// The setting is what `autostart enable` saves.
+#[test]
+fn a_daemon_that_starts_at_login_stays_until_a_newer_client_comes() {
+    let (_tmp, dir) = data_dir();
+    finchpost_core::store::Store::open(&dir)
+        .unwrap()
+        .set_setting("autostart", "1")
+        .unwrap();
+    let mut daemon = spawn_with_idle(&dir, "100");
+    // Up, and then unused for ten idle times.
+    Raw::wait_for(&dir).close();
+    sleep(Duration::from_secs(1));
+    assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon left");
+    retire(&dir).close();
+    let (code, err) = wait_exit(&mut daemon);
+    assert_eq!(code, Some(0), "{err}");
+}
+
 #[test]
 fn a_daemon_nobody_connects_to_exits() {
     let (_tmp, dir) = data_dir();

@@ -245,7 +245,7 @@ impl Syncer {
             [.., last] if self.refused => Some(last.clone()),
             [first, rest @ ..] => Some(format!("{first} (and {} more)", rest.len())),
         };
-        let account = self.account;
+        let (account, refused) = (self.account, self.refused);
         let recorded = self
             .store(move |store| match error {
                 None if only_inbox => Ok(()),
@@ -253,7 +253,7 @@ impl Syncer {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
                     store.set_synced(account, now.as_secs().try_into()?)
                 }
-                Some(error) => store.set_sync_error(account, &error),
+                Some(error) => store.set_sync_error(account, &error, refused),
             })
             .await;
         if let Err(err) = recorded {

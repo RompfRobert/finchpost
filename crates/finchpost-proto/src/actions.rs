@@ -842,8 +842,46 @@ impl fmt::Display for Conversation {
     }
 }
 
+/// Start finchpostd at login and keep it running.
+#[derive(Action, clap::Args, Serialize, Deserialize)]
+#[action(name = "autostart_enable", tier = "admin", output = Autostart)]
+pub struct AutostartEnable {}
+
+/// Stop starting finchpostd at login, and let it exit when unused.
+#[derive(Action, clap::Args, Serialize, Deserialize)]
+#[action(name = "autostart_disable", tier = "admin", output = Autostart)]
+pub struct AutostartDisable {}
+
+/// Result of [`AutostartEnable`] and [`AutostartDisable`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Autostart {
+    pub enabled: bool,
+    /// Where the login item is, or was.
+    pub item: String,
+}
+
+impl fmt::Display for Autostart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let item = text::line(&self.item);
+        if self.enabled {
+            write!(
+                f,
+                "finchpostd now starts at login and keeps running ({item})"
+            )
+        } else {
+            write!(
+                f,
+                "finchpostd no longer starts at login and exits when unused (removed {item})"
+            )
+        }
+    }
+}
+
 crate::actions! {
-    pub enum AnyAction { Ping, AccountAdd, SyncMail, GetStatus, ListMail, ReadMail, ShowThread }
+    pub enum AnyAction {
+        Ping, AccountAdd, SyncMail, GetStatus, ListMail, ReadMail, ShowThread, AutostartEnable,
+        AutostartDisable
+    }
 }
 
 #[cfg(test)]

@@ -121,6 +121,19 @@ pub struct Listed {
     pub flags: Vec<String>,
 }
 
+/// The key in `settings` that is there while the account is parked.
+const PARKED: &str = "parked";
+
+fn set_parked(db: &Connection, parked: bool) -> Result<()> {
+    let sql = if parked {
+        "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, '')"
+    } else {
+        "DELETE FROM settings WHERE key = ?1"
+    };
+    db.execute(sql, [PARKED])?;
+    Ok(())
+}
+
 /// Of a placement `p`.
 const UNSEEN: &str = "instr(lower(' ' || p.flags || ' '), ' \\seen ') = 0";
 
@@ -260,6 +273,7 @@ impl Store {
         if moved == Some(true) {
             forget_server_state(&tx, id)?;
         }
+        set_parked(&tx, false)?;
         tx.commit()?;
         Ok(id)
     }
@@ -307,18 +321,31 @@ impl Store {
     }
 
     pub fn set_synced(&mut self, account: i64, at: i64) -> Result<()> {
-        self.db.execute(
+        let tx = self.db.transaction()?;
+        tx.execute(
             "UPDATE accounts SET last_sync = ?2, last_error = NULL WHERE id = ?1",
             params![account, at],
         )?;
+        set_parked(&tx, false)?;
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn set_sync_error(&mut self, account: i64, error: &str) -> Result<()> {
-        self.db.execute(
+    /// Whether only a request or `account add` may try the server and the keychain again, also
+    /// after a restart.
+    pub fn parked(&self) -> Result<bool> {
+        Ok(self.setting(PARKED)?.is_some())
+    }
+
+    /// Records why a sync failed, and with `parked` that it must not be tried again by itself.
+    pub fn set_sync_error(&mut self, account: i64, error: &str, parked: bool) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute(
             "UPDATE accounts SET last_error = ?2 WHERE id = ?1",
             params![account, error],
         )?;
+        set_parked(&tx, parked)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1264,7 +1291,7 @@ mod tests {
     fn a_failed_sync_keeps_the_last_success() {
         let mut f = Fixture::new();
         f.store.set_synced(f.account, 100).unwrap();
-        f.store.set_sync_error(f.account, "offline").unwrap();
+        f.store.set_sync_error(f.account, "offline", false).unwrap();
         let account = &f.store.accounts().unwrap()[0];
         assert_eq!(account.last_sync, Some(100));
         assert_eq!(account.last_error.as_deref(), Some("offline"));
@@ -1279,10 +1306,31 @@ mod tests {
     fn saving_the_account_again_drops_the_old_error() {
         let mut f = Fixture::new();
         f.store.set_synced(f.account, 100).unwrap();
-        f.store.set_sync_error(f.account, "wrong password").unwrap();
+        f.store
+            .set_sync_error(f.account, "wrong password", true)
+            .unwrap();
         f.store.save_account(&login()).unwrap();
         let account = &f.store.accounts().unwrap()[0];
         assert_eq!((account.last_sync, &account.last_error), (Some(100), &None));
+    }
+
+    #[test]
+    fn parked_follows_the_latest_sync_and_ends_with_account_add() {
+        let mut f = Fixture::new();
+        assert!(!f.store.parked().unwrap());
+        let park = |f: &mut Fixture| {
+            f.store.set_sync_error(f.account, "refused", true).unwrap();
+            assert!(f.store.parked().unwrap());
+        };
+        park(&mut f);
+        f.store.set_sync_error(f.account, "offline", false).unwrap();
+        assert!(!f.store.parked().unwrap());
+        park(&mut f);
+        f.store.set_synced(f.account, 1).unwrap();
+        assert!(!f.store.parked().unwrap());
+        park(&mut f);
+        f.store.save_account(&login()).unwrap();
+        assert!(!f.store.parked().unwrap());
     }
 
     #[test]

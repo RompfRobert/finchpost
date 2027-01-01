@@ -14,15 +14,16 @@ pub mod text;
 pub mod transport;
 
 /// Raised on every change to the wire format.
-pub const PROTOCOL: u32 = 3;
+pub const PROTOCOL: u32 = 4;
 
 /// Exit code of `finchpostd` when another daemon already serves the data directory.
 pub const EXIT_ALREADY_RUNNING: u8 = 10;
 
 pub use actions::{
     AccountAdd, AccountAdded, AccountStatus, Action, ActionMeta, AnyAction, AttachmentInfo,
-    Conversation, GetStatus, ListMail, Listing, MAX_LIST, Mail, Ping, Pong, ReadMail, Secret,
-    ShowThread, Status, Summary, SyncMail, Synced, Tier,
+    Autostart, AutostartDisable, AutostartEnable, Conversation, GetStatus, ListMail, Listing,
+    MAX_LIST, Mail, Ping, Pong, ReadMail, Secret, ShowThread, Status, Summary, SyncMail, Synced,
+    Tier,
 };
 
 // For what `actions!` expands to.

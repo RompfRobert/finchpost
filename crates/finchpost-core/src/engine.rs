@@ -5,9 +5,9 @@
 //! after a while does a full pass again. After a failure it pauses, longer each time. Reading mail
 //! needs neither: it comes from the store.
 //!
-//! After a refused login, or a keychain that gave no password, only a request or `account add`
-//! tries again: repeated wrong passwords get accounts locked, and each read of the keychain can
-//! prompt the user.
+//! After a refused login, or a keychain that gave no password, the account is parked: only a
+//! request or `account add` tries again, also after a restart. Repeated wrong passwords get
+//! accounts locked, and each read of the keychain can prompt the user.
 //!
 //! A request ends a wait or a pause. It waits for a full pass that started after it: those that
 //! arrive during one share the next. A pass does not depend on anyone waiting for it, and only a
@@ -111,11 +111,20 @@ impl Engine {
         }
     }
 
-    /// Starts the task of the account, if there is an account and no task yet.
+    /// The store, for what the daemon keeps there itself.
+    pub fn store(&self) -> &SharedStore {
+        &self.store
+    }
+
+    /// Starts the task of the account, if there is an account and no task yet. Not for a parked
+    /// one, which waits for [`sync`](Self::sync).
     pub async fn start(&self) {
         let mut worker = self.worker.lock().await;
         // A store that cannot be read fails `sync` and `status` too, which say so.
-        if let Ok(Some(_)) = account(&self.store).await {
+        let wanted = with_store(&self.store, |store| {
+            Ok(!store.accounts()?.is_empty() && !store.parked()?)
+        });
+        if let Ok(true) = wanted.await {
             self.running(&mut worker);
         }
     }
@@ -610,7 +619,8 @@ async fn new_syncer(store: &SharedStore, keychain: &Arc<Keychain>) -> Result<Res
         Ok(password) => Ok(Ok(Syncer::new(store.clone(), id, login, password, tls))),
         Err(err) => {
             let error = format!("{err:#}");
-            let recorded = with_store(store, move |store| store.set_sync_error(id, &error)).await;
+            let recorded =
+                with_store(store, move |store| store.set_sync_error(id, &error, true)).await;
             // Not `?`: a failure to record must not have the keychain asked again by itself.
             Ok(Err(recorded.err().unwrap_or(err)))
         }
@@ -774,6 +784,110 @@ mod tests {
         assert!(error.contains("no password"), "{error}");
         let recorded = world.account().await.last_error.unwrap();
         assert!(recorded.contains("account add"), "{recorded}");
+    }
+
+    /// Greets, and answers every login with a refusal.
+    async fn serve_refusal(stream: TcpStream) {
+        const CAPABILITIES: &str = "IMAP4rev1 AUTH=PLAIN SASL-IR";
+        let mut stream = BufReader::new(stream);
+        let greeting = format!("* OK [CAPABILITY {CAPABILITIES}] ready\r\n");
+        stream.write_all(greeting.as_bytes()).await.unwrap();
+        let mut line = String::new();
+        while stream.read_line(&mut line).await.unwrap_or(0) > 0 {
+            let tag = line.split(' ').next().unwrap();
+            let reply = if line.contains("AUTHENTICATE") || line.contains("LOGIN") {
+                format!("{tag} NO [AUTHENTICATIONFAILED] wrong password\r\n")
+            } else {
+                format!("* CAPABILITY {CAPABILITIES}\r\n{tag} OK done\r\n")
+            };
+            if stream.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+            line.clear();
+        }
+    }
+
+    impl World {
+        /// As after a daemon restart: a new engine on the same store, with this password in the
+        /// keychain. The old engine must have no task left at work.
+        fn restart(&mut self, password: &str) {
+            let store = Store::open(&self._tmp.path().join("data")).unwrap();
+            let keychain = Keychain::Memory(Default::default());
+            let password = Secret::new(password.into());
+            keychain.set(&entry_name(&self.login()), &password).unwrap();
+            let busy = self.busy.clone();
+            let hook: Busy = Arc::new(move || {
+                busy.fetch_add(1, Ordering::SeqCst);
+                Box::new(Guard(busy.clone()))
+            });
+            self.engine = Arc::new(Engine::new(store, keychain, hook));
+        }
+
+        /// Starts the task, and fails if that reaches the server.
+        async fn stays_away(&self) {
+            let before = self.account().await.last_error;
+            assert!(before.is_some(), "status must still say why");
+            self.engine.start().await;
+            let reached = timeout(Duration::from_millis(300), self.server.accept()).await;
+            assert!(reached.is_err(), "a parked account reached the server");
+            assert_eq!(self.account().await.last_error, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_stays_parked_across_a_restart_until_asked() {
+        let mut world = World::new().await;
+        world.seed(Some("wrong")).await;
+        world.engine.start().await;
+        serve_refusal(world.accept().await).await;
+        world.idle().await;
+
+        world.restart("wrong");
+        world.stays_away().await;
+
+        // Asking tries again, and a second refusal parks again.
+        let request = world.sync();
+        serve_refusal(world.accept().await).await;
+        assert!(timeout(DEADLINE, request).await.unwrap().unwrap().is_err());
+        world.restart("wrong");
+        world.stays_away().await;
+
+        // So does `account add`, once the login works.
+        let add = world.add("ann@example.org", "right");
+        let (added, ()) = tokio::join!(world.engine.account_add(add), async {
+            serve_login(world.accept().await).await;
+        });
+        added.unwrap();
+        world.engine.start().await;
+        drop(world.accept().await);
+    }
+
+    #[tokio::test]
+    async fn a_missing_password_stays_parked_across_a_restart() {
+        let mut world = World::new().await;
+        world.seed(None).await;
+        assert!(world.sync().await.unwrap().is_err());
+
+        // The password is there now, but only a request may have the keychain asked again.
+        world.restart("found");
+        world.stays_away().await;
+        let request = world.sync();
+        drop(world.accept().await);
+        assert!(timeout(DEADLINE, request).await.unwrap().unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_does_not_park() {
+        let mut world = World::new().await;
+        world.seed(Some("right")).await;
+        let request = world.sync();
+        drop(world.accept().await);
+        assert!(timeout(DEADLINE, request).await.unwrap().unwrap().is_err());
+        world.idle().await;
+
+        world.restart("right");
+        world.engine.start().await;
+        drop(world.accept().await);
     }
 
     /// `account add` that was cut between the keychain and the store.

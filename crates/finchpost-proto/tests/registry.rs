@@ -45,14 +45,16 @@ fn ping_metadata() {
             "status",
             "ls",
             "read",
-            "thread"
+            "thread",
+            "autostart_enable",
+            "autostart_disable"
         ]
     );
     assert_eq!(AnyAction::ALL[0], PING);
     let [_, add, ..] = AnyAction::ALL;
     assert_eq!((add.tier, add.secret), (Tier::Admin, Some("password")));
     // A new action changes the wire format.
-    assert_eq!(finchpost_proto::PROTOCOL, 3);
+    assert_eq!(finchpost_proto::PROTOCOL, 4);
 }
 
 #[test]

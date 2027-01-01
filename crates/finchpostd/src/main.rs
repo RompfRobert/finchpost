@@ -4,28 +4,32 @@
 //! ([`EXIT_ALREADY_RUNNING`]) means another daemon already serves it, 1 is any other failure.
 //!
 //! It exits with 0 when no connection has been open and no work busy for 60 s
-//! (`FINCHPOST_IDLE_MS`), or to make room for a newer version. Clients start it with
-//! `--background`. With an account it syncs from the start; waiting for new mail is not busy.
+//! (`FINCHPOST_IDLE_MS`), unless it is set to start at login ([`autostart`]), or to make room
+//! for a newer version. Clients and a login start it with `--background`. With an account it syncs
+//! from the start; waiting for new mail is not busy.
 //!
 //! Retiring does not wait for busy work: async work is cut at its next await, blocking work
 //! gets [`SHUTDOWN_GRACE`], then the process exits. So all work must be safe to cut off.
 
+mod autostart;
+
 use std::fs::{File, TryLockError};
 use std::future::Future;
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use finchpost_core::engine::{Busy, Engine};
+use finchpost_core::store::with_store;
 use finchpost_proto::rpc::{self, HelloReply, Request, Response, Version};
 use finchpost_proto::transport::{self, Listener};
 use finchpost_proto::{
-    AccountAdd, AccountAdded, Action, AnyAction, Conversation, EXIT_ALREADY_RUNNING, GetStatus,
-    ListMail, Listing, Mail, PROTOCOL, Ping, Pong, ReadMail, ShowThread, Status, SyncMail, Synced,
-    paths, text,
+    AccountAdd, AccountAdded, Action, AnyAction, Autostart, AutostartDisable, AutostartEnable,
+    Conversation, EXIT_ALREADY_RUNNING, GetStatus, ListMail, Listing, Mail, PROTOCOL, Ping, Pong,
+    ReadMail, ShowThread, Status, SyncMail, Synced, paths, text,
 };
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
@@ -48,6 +52,8 @@ struct State {
     greeted: usize,
     /// Background work under way. Puts off the idle exit, not retirement.
     busy: usize,
+    /// Started at login and kept running: no idle exit.
+    stay: bool,
     /// No more `hello` is answered.
     retiring: bool,
     /// The newer client has its answer, so exit now.
@@ -59,6 +65,8 @@ struct State {
 struct Daemon {
     state: watch::Sender<State>,
     engine: Arc<Engine>,
+    /// The data directory.
+    dir: PathBuf,
 }
 
 impl Daemon {
@@ -67,7 +75,18 @@ impl Daemon {
         let counted = state.clone();
         let hook: Busy = Arc::new(move || Box::new(busy(&counted)));
         let engine = Arc::new(Engine::open(dir, hook)?);
-        Ok(Daemon { state, engine })
+        let dir = dir.to_owned();
+        Ok(Daemon { state, engine, dir })
+    }
+
+    /// Takes over what the settings say about the daemon itself.
+    async fn restore(&self) -> anyhow::Result<()> {
+        let setting = with_store(self.engine.store(), |store| {
+            store.setting(autostart::SETTING)
+        });
+        let stay = autostart::enabled(setting.await?);
+        self.state.send_modify(|state| state.stay = stay);
+        Ok(())
     }
 }
 
@@ -111,6 +130,7 @@ fn run() -> anyhow::Result<ExitCode> {
         .build()?;
     let served = runtime.block_on(async {
         let listener = Listener::bind(&dir)?;
+        daemon.restore().await?;
         // With an account, its sync starts now and not with the first `sync`.
         daemon.engine.start().await;
         let mut accepting = tokio::spawn(accept(listener, daemon));
@@ -142,7 +162,8 @@ async fn lifetime(mut changes: watch::Receiver<State>, idle: Duration) -> anyhow
     loop {
         let (active, retired) = {
             let state = changes.borrow_and_update();
-            (state.open > 0 || state.busy > 0, state.retired)
+            let active = state.open > 0 || state.busy > 0 || state.stay;
+            (active, state.retired)
         };
         if retired {
             return Ok(());
@@ -400,6 +421,12 @@ async fn handle(daemon: Daemon, request: Request) -> Response {
         Ok(AnyAction::ListMail(action)) => respond(id, daemon, action, ls).await,
         Ok(AnyAction::ReadMail(action)) => respond(id, daemon, action, read).await,
         Ok(AnyAction::ShowThread(action)) => respond(id, daemon, action, thread).await,
+        Ok(AnyAction::AutostartEnable(action)) => {
+            respond(id, daemon, action, autostart_enable).await
+        }
+        Ok(AnyAction::AutostartDisable(action)) => {
+            respond(id, daemon, action, autostart_disable).await
+        }
         Err((code, message)) => Response::error(id, code, message),
     }
 }
@@ -454,6 +481,14 @@ async fn read(daemon: Daemon, read: ReadMail) -> anyhow::Result<Mail> {
 
 async fn thread(daemon: Daemon, show: ShowThread) -> anyhow::Result<Conversation> {
     daemon.engine.thread(show).await
+}
+
+async fn autostart_enable(daemon: Daemon, _: AutostartEnable) -> anyhow::Result<Autostart> {
+    autostart::set(daemon, true).await
+}
+
+async fn autostart_disable(daemon: Daemon, _: AutostartDisable) -> anyhow::Result<Autostart> {
+    autostart::set(daemon, false).await
 }
 
 #[cfg(test)]
@@ -685,6 +720,28 @@ mod tests {
         let read = rpc::read_line(&mut peer.0, rpc::MAX_REPLY);
         assert!(timeout(DEADLINE, read).await.unwrap().unwrap().is_none());
         until(&mut changes, |state| state.open + state.busy == 0).await;
+    }
+
+    #[tokio::test]
+    async fn a_daemon_that_starts_at_login_has_no_idle_exit_but_still_retires() {
+        let (daemon, changes, _tmp) = daemon();
+        let idle = Duration::from_millis(20);
+        daemon.state.send_modify(|state| state.stay = true);
+        let mut end = std::pin::pin!(lifetime(changes.clone(), idle));
+        assert!(timeout(idle * 10, &mut end).await.is_err());
+        // Turned off while it waits.
+        daemon.state.send_modify(|state| state.stay = false);
+        timeout(DEADLINE, &mut end).await.unwrap().unwrap();
+
+        daemon.state.send_modify(|state| state.stay = true);
+        let mut newer = Peer::connect(&daemon, &Fake::default());
+        let refusal = newer.hello(PROTOCOL + 1).await.unwrap_err();
+        assert_eq!(refusal.code, rpc::RETIRING);
+        drop(newer);
+        timeout(DEADLINE, lifetime(changes, idle))
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
