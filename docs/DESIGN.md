@@ -165,7 +165,7 @@ Built on `rmcp`. Tools are generated from the Action registry (`search`, `read`,
 - Frontend: **Leptos** (all Rust, compiled to WASM) unless velocity forces Svelte. Decide at M3.
 - HTML mail renders in a sandboxed iframe with a strict CSP after `ammonia` sanitisation; remote content blocked until allowed per sender.
 - Plain-text-first composer with Markdown, optional HTML output.
-- Light and dark, compact density, every action on the keyboard, command palette (`Ctrl+K`) that lists the same Actions as the CLI.
+- Light and dark, with an option to keep the reading pane light while the rest of the app is dark. Compact density, every action on the keyboard, command palette (`Ctrl+K`) that lists the same Actions as the CLI.
 
 ## 10. Building blocks
 
