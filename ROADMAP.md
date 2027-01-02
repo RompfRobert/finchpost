@@ -59,6 +59,7 @@ Done when: Finchpost is usable as the only mail client for a week.
 
 - [ ] **Decide:** frontend, Leptos or Svelte
 - [ ] Three-pane Tauri app with light and dark themes
+- [ ] Option to keep the reading pane light while the rest of the app is dark
 - [ ] Conversation view, toggleable per folder
 - [ ] Sanitised, sandboxed HTML mail with remote content blocked by default
 - [ ] Composer: plain text first, Markdown, optional HTML output
