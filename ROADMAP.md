@@ -51,6 +51,7 @@ Done when: an agent can triage the inbox safely through MCP.
 - [ ] Full-text search and query syntax
 - [ ] Drafts, outbox, SMTP send
 - [ ] MCP server (`finchpost mcp`) generated from the registry, with message bodies marked as untrusted
+- [ ] Switch the rustls provider from `ring` (marked deprecated, no post-quantum key exchange) to `aws-lc-rs`, as its own change, building on Linux, macOS and Windows
 
 ## M3: GUI
 
