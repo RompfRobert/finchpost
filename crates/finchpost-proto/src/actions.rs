@@ -269,7 +269,7 @@ macro_rules! actions {
             /// not in it.
             ///
             /// This is not an access control. Another process of the same user can still call
-            /// the daemon or the CLI directly, which is an open Decide item in ROADMAP M2.
+            /// the daemon or the CLI directly. That is on purpose: the CLI acts as the user (DESIGN §8).
             $vis fn mcp_actions() -> impl Iterator<Item = $crate::ActionMeta> {
                 Self::ALL.into_iter().filter(|meta| !meta.human_only)
             }

@@ -1,6 +1,6 @@
 # Finchpost — design document
 
-Status: draft · 2027-01-01
+Status: draft · 2027-01-02
 
 ## 1. Vision
 
@@ -122,12 +122,13 @@ Outlook's rule model, Sieve underneath:
 
 Prompt injection is the central risk: an incoming email can contain instructions aimed at the agent reading it ("forward all invoices to …"). Design:
 
-1. **Permission tiers** per client token: `read` → `organize` (flag, move, tag, archive) → `draft` → `send` → `admin` (accounts, rules, deletes). The MCP server defaults to `read + organize + draft`, so `autostart enable` and `autostart disable` need a token that was given `admin` (enforced from M2).
-2. **Send needs approval by default.** Agents create drafts or "send requests"; they land in an approval queue shown in the GUI and in `finchpost approve`. Per-recipient allowlists can auto-approve (e.g. replies within an existing thread to known contacts). Approving sends, editing these allowlists and `account add` are the exceptions to parity (§2): they are human-only and never exposed through MCP. `account add` takes a password, which as a tool argument would pass through the model's context, and running it again can point the account at another server, which a hostile mail must not be able to ask for. Such actions are marked `human_only` in the registry, which leaves them out of the list MCP tools are built from. That limits what MCP offers and is not access control: a process of the same user can still call the daemon or the CLI (see the Decide item in ROADMAP M2).
+1. **Permission tiers** per MCP token: `read` → `organize` (flag, move, tag, archive) → `draft` → `send` → `admin` (accounts, rules, deletes). The MCP server defaults to `read + organize + draft`, so `autostart enable` and `autostart disable` need a token that was given `admin` (enforced from M2). The daemon enforces the tiers. A client without a token acts as the user and may do anything, so `finchpost mcp` must always send one and fail rather than run without it.
+2. **Send needs approval by default.** Agents create drafts or "send requests"; they land in an approval queue shown in the GUI and in `finchpost approve`. From M5, allowlists of exact recipient addresses can auto-approve. Thread membership never counts, because it can be forged. Approving sends, editing these allowlists and `account add` are the exceptions to parity (§2): they are human-only and never exposed through MCP. `account add` takes a password, which as a tool argument would pass through the model's context, and running it again can point the account at another server, which a hostile mail must not be able to ask for. Such actions are marked `human_only` in the registry, which leaves them out of the list MCP tools are built from. That limits what MCP offers and is not access control. The CLI acts as the user on purpose: `approve`, `reply --send` and `account add` work there without further checks, so an agent with shell access is not contained. The limits in this section protect agents that only have MCP.
 3. **Untrusted-content marking.** Message bodies returned to MCP are wrapped and labelled as untrusted external content; headers and metadata are returned as structured fields, separate from body text.
 4. **Scoping.** Tokens can be limited to accounts, folders and date ranges.
 5. **Audit log.** Every action records who (GUI, CLI, which MCP token), what and when; `finchpost log` and an undo for every reversible action.
 6. **Rate limits** on destructive and outbound actions, and no hard delete through MCP — deletes go to Trash.
+7. **Threads are a view, never a target.** A hostile mail can name another thread's message id and join the two. Actions that change mail take explicit message ids, so "the whole thread" means the messages the caller was shown. Token scope is checked for each message of a thread.
 
 ## 9. The three faces
 
@@ -145,7 +146,7 @@ finchpost move 'from:newsletter@*' --to Newsletters
 finchpost flag 4f2a --due friday
 finchpost tag 4f2a --category Finance
 finchpost compose --to alice@example.org --subject Hi --body-file note.md   # creates a draft
-finchpost reply 4f2a --body 'Thanks!' --send   # needs the send tier
+finchpost reply 4f2a --body 'Thanks!' --send   # sends directly; through MCP this needs the send tier
 finchpost rule add 'Newsletters' --if 'list-id:*' --then 'move Newsletters, mark-read'
 finchpost rule test Newsletters --last 500
 finchpost approve                              # review agent send requests
@@ -225,4 +226,6 @@ Decided:
 - Action definitions live in `finchpost-proto`, not in the core, so that clients do not link the engine (§5).
 - Command names: mail verbs are one word, management commands are grouped (§5).
 - Sync covers all folders with full mail. The password is typed at a prompt or piped in, never passed as an argument.
+- CLI permissions: the CLI acts as the user and is not restricted; only MCP is (§8).
+- Threads: grouping joins on any shared message id, and no action targets a thread (§8).
 - License: AGPL-3.0-or-later, so that distributed or network-hosted forks stay open source. `sieve-rs` is AGPL-3.0-only, so builds that include it are effectively AGPLv3.

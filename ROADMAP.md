@@ -37,16 +37,17 @@ Done when: a daily inbox is readable offline from the CLI.
 
 Done when: an agent can triage the inbox safely through MCP.
 
-- [ ] **Decide:** how CLI callers get a permission tier. An agent with shell access can run `finchpost approve` or `finchpost reply --send` as the user, or `finchpost account add` with a piped password, so the MCP limits alone do not contain it.
-- [ ] **Decide:** which milestones get the features that DESIGN describes but no milestone lists: pinning, follow-up dates on flags, the rule-driven "important first" view (§3), and auto-approve allowlists for sends (§8).
+- [x] **Decide:** how CLI callers get a permission tier: the CLI acts as the user and may do anything, including `approve`, `reply --send` and `account add`. Only MCP is restricted (§8)
+- [x] **Decide:** which milestones get the features that DESIGN describes but no milestone listed: follow-up dates in M2, pinning in M3, the "important first" view in M4, auto-approve allowlists in M5
 - [x] **Decide:** whether MCP may offer `account add` and `autostart enable`/`disable`: `account add` never (it is `human_only`), `autostart` only to a token with the `admin` tier (§8)
-- [ ] **Decide:** how threads guard against a hostile mail that names another thread's message id and so joins the two, before any action applies to a whole thread.
-- [ ] Human-only approval. Since M0 the registry can keep an action out of MCP (`human_only`, `mcp_actions()`), so that an agent gets no `approve` tool to approve its own sends with. Still open: the approve action itself, and enforcement against callers that reach the daemon or CLI directly (see the first **Decide** item).
-- [ ] Permission tiers and token scoping (§8)
+- [x] **Decide:** how threads guard against a hostile mail that names another thread's message id and so joins the two: grouping stays, and no action targets a thread, only explicit message ids (§8)
+- [ ] Human-only approval. Since M0 the registry can keep an action out of MCP (`human_only`, `mcp_actions()`), so that an agent gets no `approve` tool to approve its own sends with. Still open: the approve action itself.
+- [ ] Permission tiers and token scoping for MCP, checked per message, also on reads (§8)
 - [ ] Approval queue and `finchpost approve`
 - [ ] Audit log, `finchpost log`, and undo for reversible actions
 - [ ] Rate limits on destructive and outbound actions; no hard delete through MCP
 - [ ] Flags, move, archive, categories
+- [ ] Follow-up dates on flags (`flag --due`) and a filter for them; reminders come with snooze (M5)
 - [ ] Offline mutation queue and conflict handling
 - [ ] Full-text search and query syntax
 - [ ] Drafts, outbox, SMTP send
@@ -60,6 +61,7 @@ Done when: Finchpost is usable as the only mail client for a week.
 - [ ] **Decide:** frontend, Leptos or Svelte
 - [ ] Three-pane Tauri app with light and dark themes
 - [ ] Conversation view, toggleable per folder
+- [ ] Pinned messages
 - [ ] Sanitised, sandboxed HTML mail with remote content blocked by default
 - [ ] Composer: plain text first, Markdown, optional HTML output
 - [ ] Live updates when the CLI or an agent changes something
@@ -77,6 +79,7 @@ Done when: Outlook-style rules work from all three faces.
 - [ ] Server-side rules through ManageSieve
 - [ ] Dry run: `finchpost rule test`
 - [ ] GUI rule editor
+- [ ] Rule-driven "important first" view (§3)
 - [ ] Raw Sieve for power users
 
 ## M5: Polish
@@ -89,6 +92,7 @@ Done when: the first public release is out.
 - [ ] Snooze, schedule send
 - [ ] Quick Steps
 - [ ] Search folders
+- [ ] Auto-approve allowlists for sends, by exact recipient address (§8)
 - [ ] Signed installers on all three platforms (Apple notarisation, Windows certificate)
 
 ## Later
