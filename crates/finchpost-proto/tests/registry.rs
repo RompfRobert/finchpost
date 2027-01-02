@@ -297,3 +297,16 @@ fn account_add_takes_its_password_from_no_argument() {
         assert!(parse(bad).is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn mcp_gets_no_account_add_but_does_get_autostart() {
+    let mcp: Vec<ActionMeta> = AnyAction::mcp_actions().collect();
+    let names: Vec<_> = mcp.iter().map(|meta| meta.name).collect();
+    assert!(!names.contains(&"account_add"), "{names:?}");
+    // A password would pass through the model's context.
+    assert!(mcp.iter().all(|meta| meta.secret.is_none()), "{names:?}");
+    for name in ["autostart_enable", "autostart_disable"] {
+        let meta = mcp.iter().find(|meta| meta.name == name);
+        assert_eq!(meta.map(|meta| meta.tier), Some(Tier::Admin), "{name}");
+    }
+}

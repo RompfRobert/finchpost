@@ -37,9 +37,9 @@ Done when: a daily inbox is readable offline from the CLI.
 
 Done when: an agent can triage the inbox safely through MCP.
 
-- [ ] **Decide:** how CLI callers get a permission tier. An agent with shell access can run `finchpost approve` or `finchpost reply --send` as the user, so the MCP limits alone do not contain it.
+- [ ] **Decide:** how CLI callers get a permission tier. An agent with shell access can run `finchpost approve` or `finchpost reply --send` as the user, or `finchpost account add` with a piped password, so the MCP limits alone do not contain it.
 - [ ] **Decide:** which milestones get the features that DESIGN describes but no milestone lists: pinning, follow-up dates on flags, the rule-driven "important first" view (§3), and auto-approve allowlists for sends (§8).
-- [ ] **Decide:** whether MCP may offer `account add` (it takes a password) and `autostart enable`/`disable`. The registry lists all three today; no MCP server exists yet.
+- [x] **Decide:** whether MCP may offer `account add` and `autostart enable`/`disable`: `account add` never (it is `human_only`), `autostart` only to a token with the `admin` tier (§8)
 - [ ] **Decide:** how threads guard against a hostile mail that names another thread's message id and so joins the two, before any action applies to a whole thread.
 - [ ] Human-only approval. Since M0 the registry can keep an action out of MCP (`human_only`, `mcp_actions()`), so that an agent gets no `approve` tool to approve its own sends with. Still open: the approve action itself, and enforcement against callers that reach the daemon or CLI directly (see the first **Decide** item).
 - [ ] Permission tiers and token scoping (§8)

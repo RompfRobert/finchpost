@@ -4,14 +4,14 @@ Status: draft · 2027-01-01
 
 ## 1. Vision
 
-A mail client that feels like Outlook at its best — a fast three-pane window, conversations, rules, flags, categories, keyboard everything — without the bloat, the ads, the cloud lock-in or the telemetry. Written in Rust, local-first, and built so that **every single thing the GUI can do, the CLI and an MCP server can do too.** You read mail in the GUI; your AI agents triage it from the terminal; both see the same state instantly.
+A mail client that feels like Outlook at its best — a fast three-pane window, conversations, rules, flags, categories, keyboard everything — without the bloat, the ads, the cloud lock-in or the telemetry. Written in Rust, local-first, and built so that **every single thing the GUI can do, the CLI and an MCP server can do too** (apart from the few human-only actions in §8). You read mail in the GUI; your AI agents triage it from the terminal; both see the same state instantly.
 
 No one ships GUI, CLI and MCP together today. Thunderbird is GUI-first with bolted-on add-on bridges, himalaya/mxr are CLI-first with no real GUI, the MCP servers are headless. Finchpost treats all three as equal front ends of one engine.
 
 ## 2. Principles
 
 1. **One engine, three faces.** All logic lives in the core. GUI, CLI and MCP are thin and contain no mail logic.
-2. **Parity by construction.** Every action is defined once (an `Action` in `finchpost-proto`, handled in the daemon) and the CLI subcommand, MCP tool and GUI command are generated from that definition. A feature cannot exist in one face but not the others.
+2. **Parity by construction.** Every action is defined once (an `Action` in `finchpost-proto`, handled in the daemon) and the CLI subcommand, MCP tool and GUI command are generated from that definition. A feature cannot exist in one face but not the others, except that MCP never gets the human-only actions (§8).
 3. **Fast.** Cold start under 300 ms, any folder opens from the local store without touching the network, search is local and instant.
 4. **Minimal.** Mail first. Every feature must earn its place; when in doubt, leave it out.
 5. **Local-first and private.** Mail lives on your disk. No telemetry, no accounts, no Finchpost cloud. Remote images blocked by default.
@@ -89,7 +89,7 @@ pub struct Ping {}
 actions! { pub enum AnyAction { Ping } }
 ```
 
-The derive records name, help text (the doc comment), permission tier, output type and `human_only`. The one list in `actions!` produces the `clap` subcommand, the JSON-RPC method and the output format (text or `--json`), and the daemon does not compile until every listed action has a handler. The MCP tool with its JSON Schema as input schema (`account_add`) arrives in M2 and the Tauri command binding in M3, from the same definition. Mail verbs are one word (`ls`, `read`, `thread`, `move`, `search`, `flag`, `tag`, `compose`, `reply`, `approve`, `sync`, `status`, `ping`) and management commands are grouped (`account add`, `rule add`, `rule test`, `autostart enable`): the action `account_add` is that JSON-RPC method and MCP tool name, and `finchpost account add` in the CLI. A field marked `#[action(secret)]`, such as a password, is never a command line argument: the CLI asks for it with a hidden prompt, or reads one line from stdin. Adding a feature means adding an action; all three front ends get it for free.
+The derive records name, help text (the doc comment), permission tier, output type and `human_only`. The one list in `actions!` produces the `clap` subcommand, the JSON-RPC method and the output format (text or `--json`), and the daemon does not compile until every listed action has a handler. The MCP tool with its JSON Schema as input schema (`rule_add`) arrives in M2 and the Tauri command binding in M3, from the same definition. Mail verbs are one word (`ls`, `read`, `thread`, `move`, `search`, `flag`, `tag`, `compose`, `reply`, `approve`, `sync`, `status`, `ping`) and management commands are grouped (`account add`, `rule add`, `rule test`, `autostart enable`): the action `account_add` is that JSON-RPC method, and `finchpost account add` in the CLI. A field marked `#[action(secret)]`, such as a password, is never a command line argument: the CLI asks for it with a hidden prompt, or reads one line from stdin. Adding a feature means adding an action; all three front ends get it for free, unless it is human-only (§8).
 
 ### Storage
 
@@ -122,8 +122,8 @@ Outlook's rule model, Sieve underneath:
 
 Prompt injection is the central risk: an incoming email can contain instructions aimed at the agent reading it ("forward all invoices to …"). Design:
 
-1. **Permission tiers** per client token: `read` → `organize` (flag, move, tag, archive) → `draft` → `send` → `admin` (accounts, rules, deletes). The MCP server defaults to `read + organize + draft`.
-2. **Send needs approval by default.** Agents create drafts or "send requests"; they land in an approval queue shown in the GUI and in `finchpost approve`. Per-recipient allowlists can auto-approve (e.g. replies within an existing thread to known contacts). Approving sends and editing these allowlists are the one exception to parity (§2): they are human-only and never exposed through MCP. Such actions are marked `human_only` in the registry, which leaves them out of the list MCP tools are built from. That limits what MCP offers and is not access control: a process of the same user can still call the daemon or the CLI (see the Decide item in ROADMAP M2).
+1. **Permission tiers** per client token: `read` → `organize` (flag, move, tag, archive) → `draft` → `send` → `admin` (accounts, rules, deletes). The MCP server defaults to `read + organize + draft`, so `autostart enable` and `autostart disable` need a token that was given `admin` (enforced from M2).
+2. **Send needs approval by default.** Agents create drafts or "send requests"; they land in an approval queue shown in the GUI and in `finchpost approve`. Per-recipient allowlists can auto-approve (e.g. replies within an existing thread to known contacts). Approving sends, editing these allowlists and `account add` are the exceptions to parity (§2): they are human-only and never exposed through MCP. `account add` takes a password, which as a tool argument would pass through the model's context, and running it again can point the account at another server, which a hostile mail must not be able to ask for. Such actions are marked `human_only` in the registry, which leaves them out of the list MCP tools are built from. That limits what MCP offers and is not access control: a process of the same user can still call the daemon or the CLI (see the Decide item in ROADMAP M2).
 3. **Untrusted-content marking.** Message bodies returned to MCP are wrapped and labelled as untrusted external content; headers and metadata are returned as structured fields, separate from body text.
 4. **Scoping.** Tokens can be limited to accounts, folders and date ranges.
 5. **Audit log.** Every action records who (GUI, CLI, which MCP token), what and when; `finchpost log` and an undo for every reversible action.

@@ -504,7 +504,7 @@ impl fmt::Display for Pong {
 
 /// Add the mail account, or change how to log in to it.
 #[derive(Action, clap::Args, Serialize, Deserialize)]
-#[action(name = "account_add", tier = "admin", output = AccountAdded)]
+#[action(name = "account_add", tier = "admin", output = AccountAdded, human_only)]
 pub struct AccountAdd {
     /// The mail address
     pub address: String,
