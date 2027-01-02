@@ -21,7 +21,7 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::Console::{
-    STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    FreeConsole, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -93,10 +93,17 @@ pub fn remove_socket(_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// For a daemon started without handle inheritance. std still hands it the numbers of the
-/// client's handles, which are invalid here, or later name something else. Must be called before
-/// anything prints or opens a file.
+/// Leaves the console, then forgets the std handles.
+///
+/// `finchpostd` is a console program, so a start at login gives it a window, and closing that
+/// would end it. A client starts it without one.
+///
+/// A daemon started without handle inheritance still gets from std the numbers of the client's
+/// handles, which are invalid here, or later name something else. Must be called before anything
+/// prints or opens a file.
 pub fn clear_std_handles() {
+    // SAFETY: takes no arguments. It fails if there is no console, which is what is wanted.
+    unsafe { FreeConsole() };
     for which in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
         // SAFETY: only changes which handle the process counts as standard. Null means none,
         // which std treats as a closed stream. Nothing has taken the old value yet.

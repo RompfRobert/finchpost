@@ -21,6 +21,15 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::runtime::Runtime;
 use tokio::time::timeout;
 
+// Only debug builds have a keychain other than the real one, which no test may touch.
+#[cfg(debug_assertions)]
+mod account;
+#[cfg(debug_assertions)]
+#[path = "../../finchpost-core/tests/common/mod.rs"]
+mod common;
+#[cfg(debug_assertions)]
+mod mail;
+
 /// For reads, writes and waits in the tests. Longer than the deadline of the client.
 const DEADLINE: Duration = Duration::from_secs(30);
 /// An idle time no daemon reaches during a test.
@@ -91,16 +100,24 @@ fn spawn_locked(command: &mut Command) -> Child {
     command.spawn().unwrap()
 }
 
-/// `finchpost ping`, as a user would run it.
-fn ping_command(exe: impl AsRef<Path>, dir: impl AsRef<Path>) -> Command {
+/// `finchpost`, as a user would run it.
+fn command(exe: impl AsRef<Path>, dir: impl AsRef<Path>) -> Command {
     let mut command = Command::new(exe.as_ref());
     command
-        .arg("ping")
         .env("FINCHPOST_DIR", dir.as_ref())
         .env("FINCHPOST_IDLE_MS", LONG_IDLE_MS)
+        // The daemon it starts inherits this, and so stays away from the real keychain.
+        .env("FINCHPOST_KEYCHAIN", "memory")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command
+}
+
+/// `finchpost ping`.
+fn ping_command(exe: impl AsRef<Path>, dir: impl AsRef<Path>) -> Command {
+    let mut command = command(exe, dir);
+    command.arg("ping");
     command
 }
 
@@ -156,6 +173,7 @@ fn spawn_with_idle(dir: &Path, idle_ms: &str) -> Daemon {
         Command::new(daemon_exe())
             .env("FINCHPOST_DIR", dir)
             .env("FINCHPOST_IDLE_MS", idle_ms)
+            .env("FINCHPOST_KEYCHAIN", "memory")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped()),
@@ -400,6 +418,48 @@ fn an_idle_daemon_exits_but_not_while_a_client_is_connected() {
     let (code, err) = wait_exit(&mut daemon);
     assert_eq!(code, Some(0), "{err}");
     assert_no_socket(&dir);
+}
+
+/// The daemon refuses, as a start at login would not know `FINCHPOST_DIR`. The home folder is
+/// moved as well, and systemd cut off, so that a broken check could only write into the temporary
+/// directory. Not on Windows, where nothing moves the `Run` key.
+#[cfg(unix)]
+#[test]
+fn autostart_is_refused_for_a_data_directory_that_is_not_the_default() {
+    let (tmp, dir) = data_dir();
+    let home = tmp.tmp.path().join("home");
+    for verb in ["enable", "disable"] {
+        let out = output(
+            command(env!("CARGO_BIN_EXE_finchpost"), &dir)
+                .args(["autostart", verb])
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .env("XDG_RUNTIME_DIR", &home)
+                .env_remove("DBUS_SESSION_BUS_ADDRESS"),
+        );
+        assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+        let error = stderr(&out);
+        assert!(error.contains("default data directory"), "{error}");
+    }
+    assert!(!home.exists(), "something was written");
+}
+
+/// The setting is what `autostart enable` saves.
+#[test]
+fn a_daemon_that_starts_at_login_stays_until_a_newer_client_comes() {
+    let (_tmp, dir) = data_dir();
+    finchpost_core::store::Store::open(&dir)
+        .unwrap()
+        .set_setting("autostart", "1")
+        .unwrap();
+    let mut daemon = spawn_with_idle(&dir, "100");
+    // Up, and then unused for ten idle times.
+    Raw::wait_for(&dir).close();
+    sleep(Duration::from_secs(1));
+    assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon left");
+    retire(&dir).close();
+    let (code, err) = wait_exit(&mut daemon);
+    assert_eq!(code, Some(0), "{err}");
 }
 
 #[test]
@@ -727,6 +787,28 @@ fn ping_rejects_replies_for_another_request_or_protocol() {
         assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
         assert!(out.stdout.is_empty());
     }
+}
+
+/// Requests are limited to [`MAX_LINE`], replies are not.
+#[test]
+fn a_reply_longer_than_a_request_may_be_is_read() {
+    let version = "7".repeat(2 * MAX_LINE);
+    let pong = json!({ "jsonrpc": "2.0", "id": 1, "result": { "pid": 42, "version": version } });
+    let out = ping_fake_daemon(vec![vec![reply_hello(PROTOCOL), pong]]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        out.stdout,
+        format!("finchpostd {version} (pid 42)\n").as_bytes()
+    );
+}
+
+#[test]
+fn a_failed_action_exits_1_with_its_message() {
+    let error = json!({ "code": -32000, "message": "no such mail" });
+    let reply = json!({ "jsonrpc": "2.0", "id": 1, "error": error });
+    let out = ping_fake_daemon(vec![vec![reply_hello(PROTOCOL), reply]]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("no such mail"), "{}", stderr(&out));
 }
 
 /// The daemon answers a line it could not read under a null id.

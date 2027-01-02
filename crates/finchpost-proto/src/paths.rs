@@ -15,6 +15,18 @@ pub fn data_dir() -> io::Result<PathBuf> {
     )
 }
 
+/// Where the data directory is for a process that has neither `FINCHPOST_DIR` nor
+/// `XDG_DATA_HOME`, as one started at login may not.
+pub fn default_dir() -> io::Result<PathBuf> {
+    resolve(
+        None,
+        None,
+        std::env::var_os("APPDATA"),
+        std::env::home_dir(),
+        std::env::consts::OS,
+    )
+}
+
 fn resolve(
     finchpost_dir: Option<OsString>,
     xdg_data_home: Option<OsString>,

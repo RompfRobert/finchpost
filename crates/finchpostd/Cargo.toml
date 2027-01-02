@@ -8,9 +8,13 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+finchpost-core.workspace = true
 finchpost-proto.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt", "time", "io-util", "net", "sync"] }
+tokio = { workspace = true, features = ["rt", "time", "io-util", "net", "sync", "macros"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -13,12 +13,21 @@ include-dev = true
 allow = [
     "AGPL-3.0-or-later", # our own crates
     "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
     "MIT",
     "Unicode-3.0",
+    "Zlib",
 ]
 
 [advisories]
 yanked = "deny"
+ignore = [
+    # chrono is unmaintained, which is not a vulnerability. io-imap pulls it in, so dropping our
+    # own use would not remove it. Look again when io-imap moves off it.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained only, and pulled in by io-imap" },
+]
 
 [bans]
 multiple-versions = "warn"

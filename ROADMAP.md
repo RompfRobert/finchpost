@@ -2,7 +2,7 @@
 
 This is the only copy of the roadmap. The reasoning behind it lives in [docs/DESIGN.md](docs/DESIGN.md); section numbers (§) below refer to that document.
 
-**Current milestone: M1.** Milestones are done in order, and each one is finished only when its "Done when" line is true. Items marked **Decide** are open questions that block the milestone they sit in.
+**Current milestone: M2.** Milestones are done in order, and each one is finished only when its "Done when" line is true. Items marked **Decide** are open questions that block the milestone they sit in.
 
 ## M0: Skeleton
 
@@ -22,22 +22,25 @@ Done when: `finchpost ping` round-trips through `finchpostd` on Linux, macOS and
 
 Done when: a daily inbox is readable offline from the CLI.
 
-- [ ] **Decide:** how grouped commands are named. DESIGN §5 shows `finchpost message move` while §9 shows `finchpost move`. M0 supports one-word names only.
-- [ ] SQLite store and content-addressed blob store; every table that needs it carries an account id from the start, although multiple accounts only arrive in M5
-- [ ] Credentials in the OS keychain
-- [ ] IMAP sync for one account, including CONDSTORE/QRESYNC and UID validity changes
-- [ ] IMAP IDLE for new mail
-- [ ] Opt-in setting to keep `finchpostd` running in the background, started at login on all three platforms
-- [ ] Threading
-- [ ] `finchpost ls`, `read`, `thread`, `sync`, `status`, all with `--json`
-- [ ] Sync tests in CI against a local Dovecot or Stalwart, including property tests
+- [x] **Decide:** how grouped commands are named: mail verbs are one word (`ls`, `read`, `thread`, `move`, `search`, `flag`, `tag`, `compose`, `reply`, `approve`, `sync`, `status`, `ping`), management commands are grouped (`account add`, `rule add`, `rule test`, `autostart enable`; action `account_add`) (§5)
+- [x] SQLite store and content-addressed blob store; every table that needs it carries an account id from the start, although multiple accounts only arrive in M5
+- [x] Credentials in the OS keychain
+- [x] `finchpost account add` sets up the IMAP account: the login is checked before anything is saved, and the password comes from a hidden prompt or stdin
+- [x] IMAP sync for one account, including CONDSTORE/QRESYNC and UID validity changes
+- [x] IMAP IDLE for new mail
+- [x] Opt-in setting to keep `finchpostd` running in the background, started at login on all three platforms
+- [x] Threading
+- [x] `finchpost ls`, `read`, `thread`, `sync`, `status`, all with `--json`
+- [x] Sync tests in CI against a local Dovecot or Stalwart, including property tests
 
 ## M2: Act
 
 Done when: an agent can triage the inbox safely through MCP.
 
-- [ ] **Decide:** how CLI callers get a permission tier. An agent with shell access can run `finchpost approve` or `finchpost reply --send` as the user, so the MCP limits alone do not contain it.
+- [ ] **Decide:** how CLI callers get a permission tier. An agent with shell access can run `finchpost approve` or `finchpost reply --send` as the user, or `finchpost account add` with a piped password, so the MCP limits alone do not contain it.
 - [ ] **Decide:** which milestones get the features that DESIGN describes but no milestone lists: pinning, follow-up dates on flags, the rule-driven "important first" view (§3), and auto-approve allowlists for sends (§8).
+- [x] **Decide:** whether MCP may offer `account add` and `autostart enable`/`disable`: `account add` never (it is `human_only`), `autostart` only to a token with the `admin` tier (§8)
+- [ ] **Decide:** how threads guard against a hostile mail that names another thread's message id and so joins the two, before any action applies to a whole thread.
 - [ ] Human-only approval. Since M0 the registry can keep an action out of MCP (`human_only`, `mcp_actions()`), so that an agent gets no `approve` tool to approve its own sends with. Still open: the approve action itself, and enforcement against callers that reach the daemon or CLI directly (see the first **Decide** item).
 - [ ] Permission tiers and token scoping (§8)
 - [ ] Approval queue and `finchpost approve`
@@ -48,6 +51,7 @@ Done when: an agent can triage the inbox safely through MCP.
 - [ ] Full-text search and query syntax
 - [ ] Drafts, outbox, SMTP send
 - [ ] MCP server (`finchpost mcp`) generated from the registry, with message bodies marked as untrusted
+- [ ] Switch the rustls provider from `ring` (marked deprecated, no post-quantum key exchange) to `aws-lc-rs`, as its own change, building on Linux, macOS and Windows
 
 ## M3: GUI
 

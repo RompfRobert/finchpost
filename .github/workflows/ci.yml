@@ -22,7 +22,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,6 +33,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Before the tests: the CLI tests run the finchpostd binary.
       - run: cargo build --workspace --locked
+      # For the IMAP tests, which fail on Linux CI without it. Sets FINCHPOST_TEST_*.
+      - if: runner.os == 'Linux'
+        run: tests/dovecot/up.sh
       - run: cargo test --workspace --locked
 
   check:
